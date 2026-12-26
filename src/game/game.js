@@ -392,7 +392,7 @@ export class Game {
       if (pf.t >= 0.5) { pf.fps = pf.n / pf.t; pf.ms = (pf.t / pf.n) * 1000; pf.worstMs = pf.worst * 1000; pf.n = pf.t = pf.worst = 0; }
     }
     const input = this.input;
-    input.update();
+    input.update(real);
     // The RETRY / QUIT card reads its keys first: Esc or Start there quits the card, never pauses.
     this.retryCard?.update(real);
     // The Jugaad Garage menu reads Esc / A / B before they are dropped; a pause press closes it instead of pausing.

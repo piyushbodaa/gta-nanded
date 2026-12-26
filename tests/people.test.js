@@ -11,7 +11,8 @@ globalThis.document ??= { createElement: () => ({ getContext: () => ({ createRad
 
 const BLOCK = 14 * 3 + 5;
 
-test('rain umbrellas stay in the walking hand, clear the head, and stow for other poses', () => {
+test('rain umbrellas stay in the walking hand, clear the head, and stow for other poses', t => {
+  t.mock.method(Math, 'random', () => 0.5); // everyone's gait is drawn at random: walk the middle one every time
   const seeds = Array.from({ length: 90 }, (_, i) => rainGearFor(i));
   assert.deepEqual(seeds, Array.from({ length: 90 }, (_, i) => rainGearFor(i)));
   assert.ok(seeds.filter(Boolean).length > 20 && seeds.filter(Boolean).length < 75);
