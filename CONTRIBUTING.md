@@ -51,4 +51,4 @@ Then play your change: on desktop, and in a phone-sized window in landscape (the
 
 ## Releases
 
-Every pull request gets a Vercel preview; merging to `master` deploys gta.nanded.fun. The maintainer merges after playing the preview. By contributing you agree your contribution is MIT-licensed (see `LICENSE`).
+Merging to `master` deploys gta.nanded.fun. The maintainer merges after playing the branch. By contributing you agree your contribution is MIT-licensed (see `LICENSE`).

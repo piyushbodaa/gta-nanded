@@ -1,54 +1,33 @@
 # Deployment
 
-The game uses Vercel project `nanded-street-stories` in the `piyushbodaa` team.
-Its production domain is `gta.nanded.fun`.
+The game is on Firebase Hosting, as the site `piyushbodaa-gta-nanded` in the Google project
+`piyushbodaa-sites-26`. Its production domain is `gta.nanded.fun`.
 
-- Project ID: `prj_HYjBOpkXRMYsOgftLSgI2FDMRv5I`
-- Team ID: `team_e0sJjNMQndZdaCpKL27DwSMg`
 - Build: `npm ci` followed by `npm run build`
 - Published directory: `dist`
-- Framework: Vite
+- Headers: `firebase.json`
 
 ## Domain
 
-Keep the existing Hostinger nameservers and apex website. The new subdomain
-requires this record in the `nanded.fun` DNS zone:
+The Hostinger nameservers and the apex website of `nanded.fun` stay as they are. The game needs
+this record in that zone:
 
-| Type | Name | Value | TTL |
-| --- | --- | --- | --- |
-| CNAME | `gta` | `5322b10ae5c74cf1.vercel-dns-016.com.` | 300 |
-
-The Vercel domain attachment is ownership-verified. DNS must also resolve to
-Vercel before the public HTTPS address works. Do not change the separate
-`counterstrike.nanded.fun` project.
+| Type | Name | Value |
+| --- | --- | --- |
+| CNAME | `gta` | `piyushbodaa-gta-nanded.web.app.` |
 
 ## Release
 
-The Vercel project is connected to the GitHub repository
-`piyushbodaa/gta-nanded`, so releases are automatic:
+Every merge or push to `master` is tested, built and deployed to `https://gta.nanded.fun` by
+`.github/workflows/deploy.yml`, which then checks that the domain shows the new page. It signs in
+to Google for each run, so there is no key to keep.
 
-- **Every pull request and branch push** gets a preview deployment. Vercel
-  posts its link on the pull request; previews sit behind Vercel login.
-  Pull requests from forks build only after a maintainer authorises them in
-  Vercel.
-- **Every merge or push to `master`** deploys to production at
-  `https://gta.nanded.fun` within about a minute.
+Pull requests get no preview address. Merge only after the checks in CONTRIBUTING.md pass and the
+branch has been played with `npm run build && npm run preview`. To deploy again without a new
+commit, run the "Deploy site" workflow by hand from the Actions tab. To go back, choose an earlier
+release in the Firebase console, then revert the commit so that the next deploy keeps it that way.
 
-Merge only after the checks in CONTRIBUTING.md pass and the preview has been
-played. To deploy by hand (for example to redeploy without a new commit), use
-the linked checkout. It is linked through ignored `.vercel/project.json`;
-verify that the target is `piyushbodaa/nanded-street-stories` first:
-
-```sh
-npx --yes vercel@64.3.1 project inspect --non-interactive --scope piyushbodaa
-npx --yes vercel@64.3.1 deploy --prod --yes --scope piyushbodaa
-```
-
-Keep `.vercel/` and `.env*` ignored. Linking downloads an authentication token
-to `.env.local`; it must never enter source control or a shared archive.
-
-After deployment, verify the real game page and JavaScript assets at
-`https://gta.nanded.fun`, then perform a gameplay check on that domain.
+After a deployment, perform a gameplay check on `https://gta.nanded.fun`.
 
 ## Release log
 
