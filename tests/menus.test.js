@@ -2,8 +2,32 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 globalThis.addEventListener ??= () => {};
-const { tabEdges } = await import('../src/ui/menus.js');
+const { PauseMenu, tabEdges } = await import('../src/ui/menus.js');
+const { Hud } = await import('../src/ui/hud.js');
 const { tapButtons } = await import('../src/ui/tap.js');
+
+test('the pause map draws each mission and static blip once, including distant and boundary blips', () => {
+  let missionReads = 0, drawn, route;
+  const mission = { x: 20, z: 30, label: 'mission' };
+  const dynamic = { x: 40, z: 50, label: 'target' };
+  const staticBlips = [
+    { x: 100, z: 0, label: 'near race' },
+    { x: 260, z: 0, label: 'boundary landmark' },
+    { x: 500, z: 0, label: 'far garage' },
+    { x: 600, z: 0, label: 'far pump' },
+  ];
+  const g = {
+    player: { pos: { x: 0, z: 0 } },
+    missions: { blips() { missionReads++; return [mission]; } },
+    staticBlips,
+    jobs: { staticBlips: () => staticBlips.slice(0, 3) },
+  };
+  g.hud = Object.assign(Object.create(Hud.prototype), { game: g, blipList: [dynamic], route: { points: [0, 0, 100, 0] } });
+  PauseMenu.prototype._drawMap.call({ game: g, map: { draw(blips, gps) { drawn = blips; route = gps; } } });
+  assert.deepEqual(drawn.map(b => b.label).sort(), [dynamic, mission, ...staticBlips].map(b => b.label).sort());
+  assert.equal(missionReads, 1, 'mission availability is evaluated only once per redraw');
+  assert.equal(route, g.hud.route, 'the map keeps its GPS route');
+});
 
 // A pause-menu root that records its listeners, and a button that counts its clicks.
 function fakeMenu() {
@@ -109,4 +133,27 @@ test('the photo card closes on a second-finger tap of its ✕, with the other th
   assert.equal(photo.hidden, true, 'the card goes away');
   assert.equal(end.prevented, true, 'and the browser makes no second click');
   clearTimeout(g._photoT);
+});
+
+test('stats show dynamic landmark and neighbourhood totals and ignore removed save entries', () => {
+  const statsList = { innerHTML: '' };
+  globalThis.document = { getElementById: id => (id === 'stats-list' ? statsList : null) };
+  const g = {
+    save: {
+      data: {
+        story: ['c1'],
+        cash: 500,
+        stamps: ['hazur-sahib', 'nagina-ghat', 'hira-ghat', 'shikar-ghat'],
+        districts: ['Old City', 'Puyni', 'Pasadgaon'],
+        stats: { distance: 1000, fares: 2, deliveries: 1, jacked: 0, crashes: 0, punches: 0, shots: 0, kills: 0, headshots: 0, events: 0, busted: 0, wasted: 0, playTime: 60 },
+      },
+    },
+    missions: { defs: [] },
+    jobs: { landmarks: [{ id: 'hazur-sahib' }, { id: 'nagina-ghat' }, { id: 'banda-ghat' }] },
+    city: { districts: [{ name: 'Old City' }, { name: 'Vazirabad' }, { name: 'CIDCO' }, { name: 'Vishnupuri' }] },
+  };
+  PauseMenu.prototype._stats.call({ game: g });
+  assert.match(statsList.innerHTML, /<b>2\/3<\/b><span>Passport stamps<\/span>/, 'counts only stamps in current city with dynamic denominator');
+  assert.match(statsList.innerHTML, /<b>1\/4<\/b><span>Neighbourhoods<\/span>/, 'counts only districts in current city with dynamic denominator');
+  assert.doesNotMatch(statsList.innerHTML, /\/17<\/b>|\/53<\/b>/, 'no hardcoded legacy totals');
 });

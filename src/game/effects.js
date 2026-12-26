@@ -1,6 +1,6 @@
 // Particles (smoke, dust, sparks, fire, rain), skid marks and mission markers.
 import * as THREE from 'three';
-import { clamp, rng } from '../core/math.js';
+import { createRain, updateRain } from './rain.js';
 import { radialTexture } from '../world/citymat.js';
 import { sendFirst } from '../core/buffers.js';
 
@@ -9,6 +9,7 @@ const MAX = 2400;
 // marker shows: new ones each time were garbage for a cheap phone's collector.
 const _m = new THREE.Matrix4(), _q = new THREE.Quaternion(), _p = new THREE.Vector3(), _s = new THREE.Vector3(), _ONE = new THREE.Vector3(1, 1, 1);
 const _UP = new THREE.Vector3(0, 1, 0);
+const TAN31 = Math.tan(31 * Math.PI / 180); // the sizes were tuned at the 62° view
 
 export class Effects {
   constructor(scene) {
@@ -51,21 +52,9 @@ export class Effects {
     this.skids.count = 0; this.skids.visible = false; this.skids.frustumCulled = false; this.skidI = 0; this.skidN = SK;
     this.skids.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
     scene.add(this.skids);
-    // --- rain: a column of streaks that follows the camera.
-    const RN = 4200;
-    const rg = new THREE.BufferGeometry();
-    const rp = new Float32Array(RN * 6);
-    for (let i = 0; i < RN; i++) {
-      // Denser close to the camera, where streaks read best.
-      const rr = Math.pow(Math.random(), 0.7) * 30, a = Math.random() * Math.PI * 2;
-      const x = Math.cos(a) * rr, y = Math.random() * 30, z = Math.sin(a) * rr;
-      rp.set([x, y, z, x + 0.06, y - 1.3, z + 0.04], i * 6);
-    }
-    rg.setAttribute('position', new THREE.BufferAttribute(rp, 3));
-    this.rain = new THREE.LineSegments(rg, new THREE.LineBasicMaterial({ color: 0xb4c2cc, transparent: true, opacity: 0.4, fog: false, depthWrite: false }));
-    this.rain.frustumCulled = false; this.rain.visible = false;
+    this.lastPlanted = -1;
+    this.rain = createRain();
     scene.add(this.rain);
-    this.rainY = 0;
     // --- mission markers.
     this.markers = new Markers(scene);
     // Explosion flashes: a glow on the street, not a light. A PointLight, even switched off,
@@ -76,10 +65,11 @@ export class Effects {
     scene.add(this.glow);
   }
 
-  spawn(x, y, z, vx, vy, vz, life, size, r, g, b, a, { grow = 1, drag = 1, buoy = 0, fade = 1 } = {}) {
+  /** A particle; `to` is the colour it turns to over its life (a fireball going to smoke), else it keeps its own. */
+  spawn(x, y, z, vx, vy, vz, life, size, r, g, b, a, { grow = 1, drag = 1, buoy = 0, fade = 1, to = null } = {}) {
     if (!this.free.length) return;
     const i = this.free.pop();
-    this.p.push({ i, x, y, z, vx, vy, vz, life, max: life, size, r, g, b, a, grow, drag, buoy, fade });
+    this.p.push({ i, x, y, z, vx, vy, vz, life, max: life, size, r, g, b, a, grow, drag, buoy, fade, tr: to ? to[0] : r, tg: to ? to[1] : g, tb: to ? to[2] : b });
   }
 
   smoke(x, y, z, dark = 0.3, n = 1) {
@@ -90,20 +80,80 @@ export class Effects {
     for (let k = 0; k < n; k++) this.spawn(x, y + 0.2, z, (Math.random() - 0.5) * 1.5, 0.4 + Math.random() * 0.4, (Math.random() - 0.5) * 1.5, 1.1, 0.9, color[0], color[1], color[2], 0.35, { grow: 2.5, drag: 1.5 });
   }
   tyreSmoke(x, z, y = 0) { this.spawn(x, y + 0.3, z, (Math.random() - 0.5) * 0.8, 0.5, (Math.random() - 0.5) * 0.8, 1.4, 0.8, 0.85, 0.85, 0.85, 0.32, { grow: 3, drag: 1.2 }); }
+  footfalls(dt, player, wet, audio) {
+    if (dt <= 0) return;
+    const h = player.human, feet = h.anim?.feet;
+    if (player.state !== 'foot' || !player.onGround || h.anim?.family !== 'ground' || h.speed < 0.65) {
+      this.lastPlanted = -1;
+      return;
+    }
+    const planted = Number(feet[0].planted) | (Number(feet[1].planted) << 1);
+    const struck = planted & ~this.lastPlanted;
+    this.lastPlanted = planted;
+    const force = Math.min(1, 0.35 + h.speed * 0.09);
+    for (let i = 0; i < 2; i++) {
+      if (!(struck & (1 << i))) continue;
+      audio?.sfx(wet > 0.35 ? 'wetStep' : 'shoe', force);
+      if (wet <= 0.35) continue;
+      const { anchorX, anchorZ, surfaceY } = feet[i];
+      for (let j = 0; j < 5; j++) {
+        const angle = Math.random() * Math.PI * 2, push = (0.35 + Math.random()) * force;
+        this.spawn(anchorX, surfaceY + 0.035, anchorZ, Math.cos(angle) * push, 0.5 + Math.random() * force,
+          Math.sin(angle) * push, 0.18 + Math.random() * 0.08, 0.035 + force * 0.037,
+          0.62, 0.74, 0.81, 0.72 * wet, { drag: 0.8, buoy: -8.5 });
+      }
+    }
+  }
+
+  tyreSpray(vehicle, wet, speed) {
+    const s = Math.sin(vehicle.heading), c = Math.cos(vehicle.heading);
+    const strength = Math.min(1, (speed - 4) / 14) * wet;
+    // Start each wake at an actual rear contact patch, including the single wheel of a scooter.
+    for (const [wx, wz, , front] of vehicle.model.wheels) {
+      if (front) continue;
+      const x = vehicle.x + wx * c + wz * s, z = vehicle.z - wx * s + wz * c;
+      // Fill the space the tyre crossed between emissions. At driving speed a single
+      // puff per tick leaves a dotted line of perfectly matched pairs behind the car.
+      for (let j = 0; j < 2; j++) {
+        const age = j ? 0.025 + Math.random() * 0.035 : 0;
+        const outward = Math.sign(wx) * (0.45 + Math.random() * 0.8);
+        this.spawn(x - vehicle.vx * age, vehicle.y + 0.09, z - vehicle.vz * age,
+          vehicle.vx * 0.14 + outward * c, 0.55 + strength * 1.5, vehicle.vz * 0.14 - outward * s,
+          0.28 + strength * 0.18, 0.25 + strength * 0.27, 0.62, 0.69, 0.73, 0.19 * strength,
+          { grow: 2.4, drag: 1.7, buoy: -3.5 });
+      }
+    }
+  }
   sparks(x, y, z, n = 8) {
     for (let k = 0; k < n; k++) this.spawn(x, y, z, (Math.random() - 0.5) * 7, 2 + Math.random() * 3, (Math.random() - 0.5) * 7, 0.35 + Math.random() * 0.3, 0.12, 1, 0.75, 0.3, 1, { grow: 0.3, drag: 0.5, buoy: -9 });
   }
   fire(x, y, z) {
     this.spawn(x + (Math.random() - 0.5) * 0.6, y, z + (Math.random() - 0.5) * 0.6, (Math.random() - 0.5) * 0.4, 1.8 + Math.random(), (Math.random() - 0.5) * 0.4, 0.6, 0.9, 1, 0.55 + Math.random() * 0.2, 0.15, 0.8, { grow: 0.6, drag: 0.5 });
   }
-  explosion(x, y, z) {
-    for (let k = 0; k < 40; k++) {
-      const a = Math.random() * 6.28, s = 2 + Math.random() * 7;
-      this.spawn(x, y + 0.5, z, Math.cos(a) * s, 2 + Math.random() * 6, Math.sin(a) * s, 0.7 + Math.random() * 0.5, 1.6, 1, 0.5 + Math.random() * 0.3, 0.1, 0.95, { grow: 2.2, drag: 2.5 });
+  /**
+   * A blast at (x, y, z), `floor` the road under it: a white flash for a moment, a fireball of many
+   * small, uneven puffs going orange to grey smoke (big flat yellow blobs filled a close camera's
+   * view), sparks and grit thrown out, dust along the ground, and a glow on the road.
+   */
+  explosion(x, y, z, floor = y - 0.5) {
+    const R = Math.random;
+    for (let k = 0; k < 3; k++) this.spawn(x + (R() - 0.5) * 0.7, y + 0.3 + R() * 0.5, z + (R() - 0.5) * 0.7, 0, 0, 0, 0.09 + R() * 0.05, 2 + R() * 1.2, 1, 0.88, 0.55, 1, { grow: 0.7 });
+    // The fireball: big enough to read from a street away (15 m), the puffs still small and many.
+    for (let k = 0; k < 30; k++) {
+      const a = R() * 6.28, s = 1.8 + R() * 6, hot = R();
+      this.spawn(x + (R() - 0.5) * 1, y + 0.2 + R() * 0.8, z + (R() - 0.5) * 1, Math.cos(a) * s, 1.8 + R() * 5.5, Math.sin(a) * s, 0.5 + R() * 0.5, 0.45 + R() * 0.8,
+        1, 0.4 + 0.22 * hot, 0.06 + 0.1 * hot, 0.95, { grow: 1.5, drag: 3, buoy: 1.2, to: [0.33, 0.29, 0.27] });
     }
-    for (let k = 0; k < 24; k++) this.smoke(x + (Math.random() - 0.5) * 3, y + 1, z + (Math.random() - 0.5) * 3, 0.15, 1);
-    this.sparks(x, y + 1, z, 30);
-    this.flashes.push({ x, y: y - 0.4, z, t: 0.5 }); // the glow lies on the road under the blast
+    // The smoke hangs about a second and a half before it thins out (it fades as 1 - t², so most of
+    // its life it is nearly as thick as it starts), rising slowly, a mid grey that shows on the road and the sky.
+    for (let k = 0; k < 20; k++) {
+      const a = R() * 6.28, s = 0.6 + R() * 2.2, d = 0.38 + R() * 0.18;
+      this.spawn(x + Math.cos(a) * 0.9, y + 0.5 + R() * 1.6, z + Math.sin(a) * 0.9, Math.cos(a) * s, 0.8 + R() * 1.4, Math.sin(a) * s, 2.1 + R() * 1.1, 0.9 + R() * 0.8,
+        0.5, 0.36, 0.26, 0.62, { grow: 2.6, drag: 1.3, buoy: 0.22, to: [d * 0.8, d * 0.8, d * 0.84] });
+    }
+    for (let k = 0; k < 10; k++) { const a = R() * 6.28; this.spawn(x, floor + 0.25, z, Math.cos(a) * 5.5, 0.3, Math.sin(a) * 5.5, 1.3, 0.7, 0.68, 0.6, 0.5, 0.38, { grow: 3, drag: 2.2 }); }
+    this.sparks(x, y + 0.6, z, 24);
+    this.flashes.push({ x, y: floor + 0.1, z, t: 0.5 }); // the glow lies on the road under the blast, just above it
   }
   splash(x, z) {
     for (let k = 0; k < 20; k++) this.spawn(x, -2.6, z, (Math.random() - 0.5) * 4, 3 + Math.random() * 3, (Math.random() - 0.5) * 4, 0.9, 0.5, 0.8, 0.9, 1, 0.7, { grow: 1.5, buoy: -9 });
@@ -136,7 +186,8 @@ export class Effects {
       if (i >= hi) hi = i + 1;
       this.pos[i * 3] = p.x; this.pos[i * 3 + 1] = p.y; this.pos[i * 3 + 2] = p.z;
       this.size[i] = p.size * (1 + t * p.grow);
-      this.col[i * 4] = p.r; this.col[i * 4 + 1] = p.g; this.col[i * 4 + 2] = p.b; this.col[i * 4 + 3] = p.a * (1 - t * t);
+      const u = Math.min(1, t * t * 1.8); // a colour change starts slowly (a fireball stays hot a moment), done three quarters of the way
+      this.col[i * 4] = p.r + (p.tr - p.r) * u; this.col[i * 4 + 1] = p.g + (p.tg - p.g) * u; this.col[i * 4 + 2] = p.b + (p.tb - p.b) * u; this.col[i * 4 + 3] = p.a * (1 - t * t);
     }
     // Slots are handed out lowest first, so the live ones sit at the front: draw and send only
     // those (dead slots among them were zeroed above), not all 2400 every frame.
@@ -144,7 +195,10 @@ export class Effects {
     for (const k of ['position', 'pcolor', 'psize']) sendFirst(g.attributes[k], hi);
     g.setDrawRange(0, hi);
     this.points.visible = hi > 0;
-    this.mat.uniforms.scale.value = innerHeight * 0.9;
+    // Sizes in metres: the narrower the view (aiming, a scope's 4x or 8x), the bigger they draw, as everything else does.
+    const fov = camera?.fov || 62;
+    const heightPx = weather.heightPx || innerHeight;
+    this.mat.uniforms.scale.value = heightPx * 0.9 * TAN31 / Math.tan(fov * Math.PI / 360);
     // Explosion flashes light the street (the brightest one, fading over half a second).
     let li = 0;
     for (let k = this.flashes.length - 1; k >= 0; k--) {
@@ -154,14 +208,7 @@ export class Effects {
     }
     this.glow.visible = li > 0;
     this.glow.material.opacity = Math.min(1, li) * 0.9;
-    // Rain follows the camera.
-    const rainOn = weather.rain > 0.3;
-    this.rain.visible = rainOn;
-    if (rainOn) {
-      this.rainY = (this.rainY - dt * 22) % 30;
-      this.rain.position.set(camera.position.x, camera.position.y - 8 + ((this.rainY + 30) % 30) - 15, camera.position.z);
-      this.rain.material.opacity = 0.16 + weather.rain * 0.22;
-    }
+    updateRain(this.rain, dt, weather.rain || 0, weather.night || 0, heightPx, weather.low);
     this.markers.update(dt);
   }
 }
@@ -193,6 +240,8 @@ export class Markers {
     this.t = 0;
     this._c = new THREE.Color();
     this._parts = [this.column, this.ring, this.arrow];
+    // Coloured per instance from the start, so the shaders compiled ahead of play are the ones used.
+    for (const o of this._parts) o.setColorAt(0, this._c.set(0xffffff));
   }
   /** kind: 'column' (go here), 'arrow' (target above x/y/z). color hex. */
   set(list) { this.list = list; }

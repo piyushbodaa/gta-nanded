@@ -1,7 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import * as THREE from 'three';
 import { world } from './helpers.js';
 import { Vehicles } from '../src/actors/vehicles.js';
+import { Humans, makeOutfit } from '../src/actors/humans.js';
 import { vehicleModel } from '../src/actors/vehicle-models.js';
 import { createBody, speedOf, forwardSpeed, stepBody } from '../src/actors/vehicle-physics.js';
 import { Player } from '../src/actors/player.js';
@@ -304,7 +306,7 @@ test('number plates front and back on two-wheelers, tempos and ambulances; the p
     }
     return on.hi > 0 && on.lo < 0 && on.hi > all.hi - 0.35 && on.lo < all.lo + 0.35;
   };
-  const WHITE = [0xf4 / 255, 0xf4 / 255, 0xf0 / 255], YELLOW = [0xf2 / 255, 0xc2 / 255, 0x30 / 255];
+  const WHITE = new THREE.Color(0xf4f4f0).toArray(), YELLOW = new THREE.Color(0xf2c230).toArray();
   for (const type of ['bike', 'scooter', 'ambulance']) assert.ok(plate(type, WHITE), type);
   assert.ok(plate('tempo', YELLOW), 'tempo');
   assert.ok(vehicleModel('police').passengers.length >= 1);
@@ -332,6 +334,128 @@ test('lamps know what they are: tail lamps and light bars are lit apart from the
   assert.deepEqual([...kinds('hatch')].sort(), [0, 1]);
   assert.deepEqual([...kinds('police')].sort(), [0, 1, 2]);
   assert.deepEqual([...kinds('ambulance')].sort(), [0, 1, 2]);
+});
+
+test('the rear canvas of the auto leaves a sightline through the passenger window', () => {
+  const { fixed, glass } = vehicleModel('auto').geos;
+  const ray = new THREE.Raycaster(new THREE.Vector3(0.04, 1.31, -2), new THREE.Vector3(0, 0, 1));
+  const window = ray.intersectObject(new THREE.Mesh(glass))[0];
+  assert.ok(window && window.point.z < -1.2);
+  const opaque = ray.intersectObject(new THREE.Mesh(fixed))[0];
+  assert.ok(!opaque || opaque.point.z > -0.8, 'neither the curtain nor the passenger bench covers the glazing');
+});
+
+function rendererVehicles(t, colliders = OPEN) {
+  const doc = globalThis.document;
+  globalThis.document = { createElement: () => ({ getContext: () => ({ createRadialGradient: () => ({ addColorStop() {} }), fillRect() {} }) }) };
+  t.after(() => { if (doc) globalThis.document = doc; else delete globalThis.document; });
+  return new Vehicles(new THREE.Scene(), humans(), colliders, FLAT);
+}
+
+test('riders stay on their saddles as a bike or scooter banks in either direction', t => {
+  const V = rendererVehicles(t);
+  V.humans = new Humans(V.scene, 4);
+  const cam = { x: 3, z: 0 }, chassis = new THREE.Matrix4();
+  for (const type of ['bike', 'scooter']) {
+    const v = V.spawn(type, 2, -1, 0.9, { driver: false });
+    const driver = V.seatDriver(v, makeOutfit('player', 1));
+    const passenger = V.addPassenger(v, makeOutfit('woman', 3));
+    v.vz = 10;
+    const s = v.model.seat;
+    for (const lean of [0.65, -0.65, 0]) {
+      v.lean = lean;
+      v.pitch = 0.045;
+      V.render(1 / 60, cam);
+      V.humans.update(1 / 60, cam);
+      V.meshes[type].fixed.getMatrixAt(0, chassis);
+      for (const [h, seat] of [[driver, [s.x, s.y, s.z]], [passenger, v.model.passengers[0]]]) {
+        const saddle = new THREE.Vector3(...seat).applyMatrix4(chassis);
+        const d = V.humans.data, hip = h._row; // the hips are the first bone in the row
+        const pelvis = new THREE.Vector3(d[hip + 3], d[hip + 7], d[hip + 11]);
+        const error = pelvis.distanceTo(saddle);
+        assert.ok(error < 1e-5, `${type} ${h.outfit.kind} at lean ${lean}: ${error.toFixed(3)} m off the saddle`);
+      }
+    }
+    V.remove(v);
+  }
+});
+
+test('dipped beams originate at the lenses, steer on a bike, and stop at a wall', t => {
+  const wallZ = 8;
+  const V = rendererVehicles(t, { raycast(x, y, z, endX, endY, endZ) {
+    return endZ > wallZ && z < wallZ ? (wallZ - z) / (endZ - z) : 1;
+  } });
+  const driver = V.spawn('sedan', 0, 0, 0, { role: 'player' });
+  const bike = V.spawn('bike', 3, 0, 0, { role: 'traffic' });
+  V.spawn('auto', -3, 0, 0, { role: 'traffic' });
+  V.spawn('hatch', 5, 0, 0, { driver: false });
+  bike.steer = 0.33;
+  V.night = 1;
+  V.render(1 / 60, { x: 0, z: 0 });
+  assert.equal(V.beams.count, 4);
+  const m = new THREE.Matrix4(), p = new THREE.Vector3();
+  for (let i = 0; i < 4; i++) {
+    V.beams.getMatrixAt(i, m);
+    if (i < 2) {
+      p.setFromMatrixPosition(m);
+      assert.ok(Math.abs(p.x - driver.model.headlamps[i][0]) < 1e-5);
+      assert.ok(Math.abs(p.z - driver.model.headlamps[i][2]) < 1e-5);
+    }
+    p.set(0, 0, V.beamLimit.getX(i)).applyMatrix4(m);
+    assert.ok(Math.abs(p.z - wallZ) < 1e-5);
+    if (i === 2) assert.ok(p.x > bike.x + 2, 'the handlebar headlamp follows the steered tyre');
+  }
+  assert.ok(V.drivingLight.intensity > 0);
+  assert.ok(V.drivingLight.distance < 14, 'the driving light reaches the close wall');
+  V.render(1 / 60, { x: 0, z: -12 });
+  assert.equal(V.lampGlows.count, 5, 'the sedan and auto have paired rear lenses, the bike has one');
+  const tail = new THREE.Color(), brake = new THREE.Color();
+  V.lampGlows.getColorAt(0, tail);
+  driver.braking = true;
+  V.render(1 / 60, { x: 0, z: -12 });
+  V.lampGlows.getColorAt(0, brake);
+  assert.ok(brake.r > tail.r && brake.g < brake.r * 0.1);
+  driver.wrecked = true;
+  V.render(1 / 60, { x: 0, z: 0 });
+  assert.equal(V.beams.count, 2); assert.equal(V.drivingLight.intensity, 0);
+  V.night = 0;
+  V.render(1 / 60, { x: 0, z: 0 });
+  assert.equal(V.beams.visible, false);
+});
+
+test('wheel contact survives chassis roll, and front wheels steer around a common turn centre', t => {
+  const V = rendererVehicles(t);
+  const v = V.spawn('hatch', 0, 0, 0, { driver: false });
+  Object.assign(v, { pitch: 0.055, roll: 0.07, steer: 0.45 });
+  const m = new THREE.Matrix4(), q = new THREE.Quaternion(), pos = new THREE.Vector3(), scale = new THREE.Vector3();
+  V.render(1 / 60, { x: 0, z: 0 });
+  const headings = [];
+  v.model.wheels.forEach(([x, z, radius], i) => {
+    V.wheels.getMatrixAt(i, m); m.decompose(pos, q, scale);
+    assert.ok(Math.abs(pos.y - radius) < 1e-6, 'each hub stays a tyre radius above the flat road');
+    assert.ok(Math.abs(V.wheelWorld(v, i).y - pos.y) < 1e-6, 'render and interactions share hub positions');
+    const forward = new THREE.Vector3(0, 0, 1).applyQuaternion(q);
+    headings.push(Math.atan2(forward.x, forward.z));
+  });
+  assert.ok(headings[0] > headings[1] && headings[1] > 0);
+  assert.equal(headings[2], 0); assert.equal(headings[3], 0);
+  // The front tyre on a ramp rises with the road even when the chassis is diving under brakes.
+  V.city = { ...FLAT, net: { surfaceAt: (x, z) => 1 + 0.08 * z } };
+  v.y = 1;
+  V.render(1 / 60, { x: 0, z: 0 });
+  assert.ok(V.wheelWorld(v, 0).y - V.wheelWorld(v, 2).y > 0.18);
+});
+
+test('the handbrake stops rotation of the rear rims while the front tyres keep rolling', () => {
+  const v = createBody('hatch', 0, 0, 0);
+  v.vz = 12;
+  const controls = { throttle: 0, brake: 0, steer: 0, handbrake: true };
+  for (let i = 0; i < 15; i++) stepBody(v, controls, 1 / 60);
+  assert.ok(v.wheelSpin > 4);
+  assert.equal(v.rearWheelSpin, 0);
+  controls.handbrake = false;
+  stepBody(v, controls, 1 / 60);
+  assert.ok(v.rearWheelSpin > 0);
 });
 
 // ---------------------------------------------------------------- helpers

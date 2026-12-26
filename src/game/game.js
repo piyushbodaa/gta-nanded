@@ -11,6 +11,10 @@ import { clamp, dist, rng, hash2 } from '../core/math.js';
 import { Quality, ORDER, MIN_SCALE } from '../core/quality.js';
 import { Post } from '../world/post.js';
 
+// One-shot presses a cutscene throws away: the player stands and watches, weapons holstered.
+const CUTSCENE_DROPS = ['enter', 'attack', 'jump', 'action', 'job', 'reload', 'aimToggle', 'weaponNext', 'weaponPrev', 'grenade', 'wheel',
+  'slot1', 'slot2', 'slot3', 'slot4', 'slot5', 'slot6', 'slot7'];
+
 export class Game {
   constructor(canvas) {
     this.canvas = canvas;
@@ -30,7 +34,8 @@ export class Game {
     this.renderer.toneMappingExposure = 1.0;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.shadowMap.enabled = this.quality.settings.shadows > 0;
-    this.renderer.shadowMap.type = THREE.PCFShadowMap;
+    // Interpolate shadow comparisons across each texel so an awning edge stays smooth up close.
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.shadowMap.autoUpdate = false;
     this.scene = new THREE.Scene();
     this.camera3 = new THREE.PerspectiveCamera(62, innerWidth / innerHeight, 0.3, 900);
@@ -45,6 +50,7 @@ export class Game {
     this.perf = { n: 0, t: 0, worst: 0, fps: 0, ms: 0, worstMs: 0 };
     this._fails = 0; // frames in a row that threw
     this.energy = 0;
+    this.timeScale = 1; // slow motion (the weapon wheel): scales the simulation's step, not the HUD's or the governor's
     addEventListener('resize', () => this.resize());
     addEventListener('blur', () => { if (this.started && !this.paused && !this.respawning) this.pause?.openMenu(this.pause.tab); });
     // A hidden page may never come back (Android discards background tabs): keep what was
@@ -60,15 +66,20 @@ export class Game {
     this._pauseDrawn = false; // a resized canvas is blank: draw it again even behind the menu
     this.camera3.aspect = innerWidth / innerHeight;
     this.camera3.updateProjectionMatrix();
-    this.renderer.setPixelRatio(this.quality.pixelRatio());
-    this.renderer.setSize(innerWidth, innerHeight, false);
+    this._sizeRenderer();
+  }
+
+  _sizeRenderer() {
+    const ratio = this.post?.enabled ? this.quality.presentationRatio() : this.quality.pixelRatio();
+    this.renderer.setDrawingBufferSize(innerWidth, innerHeight, ratio);
     this.post?.configure(this._postSettings());
   }
 
-  /** The final pass sharpens in proportion to how far the browser will stretch the frame. */
   _postSettings() {
     const q = this.quality, s = q.settings;
-    return { msaa: s.msaa, bloom: s.bloom, sharpen: Math.min(0.4, (q.upscale() - 1) * 0.3) };
+    const display = this.renderer.getPixelRatio();
+    return { msaa: s.msaa, bloom: s.bloom, contactShade: s.dynamicShadows,
+      sceneScale: q.pixelRatio() / display, sharpen: Math.min(0.32, (q.upscale() - 1) * 0.2) };
   }
 
   async load(stage) {
@@ -81,10 +92,11 @@ export class Game {
     const w = this.world;
     this.city = w.city; this.net = w.net; this.colliders = w.colliders; this.sky = w.sky;
     this.post = new Post(this.renderer, this.sky);
+    this.post.onFallback = () => this._sizeRenderer();
     this.post.setDetail(w.textures.detail);
     this.sky.useSceneFog(!this.post.enabled);
     this.applyQuality();
-    this.humans = new Humans(this.scene, 220);
+    this.humans = new Humans(this.scene, 220, { hero: true });
     this.vehicles = new Vehicles(this.scene, this.humans, this.colliders, this.city);
     this.camera = new GameCamera(this.camera3, this.colliders);
     this.player = new Player(this, spawn.x, spawn.z, 0);
@@ -95,11 +107,9 @@ export class Game {
   applyQuality() {
     const q = this.quality.settings;
     this._pauseDrawn = false;
-    this.renderer.setPixelRatio(this.quality.pixelRatio());
-    this.renderer.setSize(innerWidth, innerHeight, false);
+    this._sizeRenderer();
     this.world.chunks.setRadius(q.viewDistance);
     this.world.sky.setViewDistance(q.viewDistance);
-    this.post.configure(this._postSettings());
     this.camera3.far = q.viewDistance + 150;
     this.camera3.updateProjectionMatrix();
     const sun = this.world.sky.sun;
@@ -107,8 +117,6 @@ export class Game {
     sun.castShadow = q.shadows > 0;
     // The bounce fill lights cast shade; without a shadow map it would only flatten the picture.
     this.world.sky.bounceOn = q.shadows > 0;
-    // A wider filter on the coarser map: soft edges instead of stair-steps, for the same 17 taps.
-    sun.shadow.radius = q.shadows >= 2048 ? 1.3 : 1.8;
     if (q.shadows > 0 && sun.shadow.mapSize.x !== q.shadows) {
       sun.shadow.mapSize.set(q.shadows, q.shadows);
       sun.shadow.map?.dispose(); sun.shadow.map = null;
@@ -238,33 +246,94 @@ export class Game {
   }
 
   /**
-   * While the menu is up, compile one at a time the shaders of everything the city hasn't drawn
-   * yet. The crowd, cars and animals would otherwise compile the first time each comes into
-   * view, and a phone that can't compile in the background stops for every one (Test Lab,
-   * 2026-10-25: a dozen programs in the first seconds of play, frames of up to a second).
-   * `going()` says whether to carry on; whatever is left compiles on first use, as before.
+   * While the menu is up, in the browser's idle time, rehearse the start. Play begins at one of
+   * `spots` (likeliest first), far from where the city was built for loading, and its first
+   * frame would build the streets there, compile shaders and send every new mesh to the
+   * graphics chip: 1.1 s on a Nord CE 3 Lite and 2.3 s on a Galaxy A15 (Test Lab, 2026-10-25).
+   * So, a slice at a time: the ground right around each spot, the shaders of everything not
+   * drawn yet (guns, crates, loot beams and tracers included), the first spot's traffic and
+   * people, and each spot drawn once behind the cover. `going()` says whether to carry on;
+   * whatever is left happens at the start, as before. `this.ready` tells how far it got.
    */
-  warmShaders(going) {
-    const r = this.renderer, seen = new Set(), todo = [];
+  getReady(spots, going) {
+    const ready = (this.ready = { filled: null, done: false });
+    const tasks = spots.map(s => until => this.world.chunks.prepare(s.x, s.z, until));
+    tasks.push(...this._shaderTasks());
+    const fill = this.fillStreets(), first = spots[0];
+    if (first) {
+      tasks.push(() => { this._standAt(first); return true; });
+      tasks.push(until => {
+        while (performance.now() < until) if (fill.next().done) { ready.filled = first.key; return true; }
+        return false;
+      });
+    }
+    for (const s of spots) tasks.push(() => { this._standAt(s); this.renderWorld(0, false); return true; });
+    this._idleRun(tasks, going, () => (ready.done = true));
+  }
+
+  /**
+   * Compile only, in idle slices: the shaders of everything in the scene, one per material and
+   * kind of mesh. No teleport and no street fill, so it is safe in play too (after the graphics
+   * chip comes back). `onDone` runs once all of them are ready.
+   */
+  warmShaders(going, onDone) {
+    this._idleRun(this._shaderTasks(), going, onDone);
+  }
+
+  /** One task per shader the scene needs: a material on a kind of mesh (instanced, coloured per instance, skinned...), which picks the variant. */
+  _shaderTasks() {
+    const r = this.renderer, seen = new Set(), tasks = [];
     this.scene.traverse(o => {
-      const m = o.material;
-      if (!(o.isMesh || o.isLine || o.isPoints) || !m || Array.isArray(m) || seen.has(m)) return;
-      seen.add(m);
-      if (!r.properties.get(m).programs) todo.push(o);
+      const m = o.material, geo = o.geometry, a = geo?.attributes;
+      if (!(o.isMesh || o.isLine || o.isPoints || o.isSprite) || !m || Array.isArray(m)) return;
+      let key = `${m.uuid} ${!!o.isInstancedMesh} ${!!o.instanceColor} ${!!o.morphTexture} ${!!o.isBatchedMesh} ${!!o.isSkinnedMesh} ${a?.color?.itemSize} ${!!a?.uv1}`;
+      if (a?.tangent) key += ' t';
+      const morph = geo?.morphAttributes;
+      if (morph && Object.keys(morph).length) key += ` m${Object.keys(morph).join()}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      tasks.push(() => {
+        // The scene is drawn into the post-processing buffer, and the target decides the program
+        // (tone mapping, colour space): compiled for the screen, it would be compiled again.
+        const was = r.getRenderTarget();
+        r.setRenderTarget(this.post?.enabled && this.post.rt ? this.post.rt : null);
+        r.compile(o, this.camera3, this.scene);
+        r.setRenderTarget(was);
+        // Without KHR_parallel_shader_compile the link goes on in the background but the first
+        // draw waits for it: wait here instead, one shader at a time.
+        for (const p of r.properties.get(m).programs?.values() ?? []) p.getUniforms();
+        return true;
+      });
     });
-    const later = f => (window.requestIdleCallback ? requestIdleCallback(f, { timeout: 100 }) : setTimeout(f, 16));
-    const next = () => {
-      const o = todo.shift();
-      if (!o || !going()) return;
-      // The scene is drawn into the post-processing buffer, and the target decides the program
-      // (tone mapping, colour space): compiled for the screen, it would be compiled again.
-      const was = r.getRenderTarget();
-      r.setRenderTarget(this.post.enabled ? this.post.rt : null);
-      r.compile(o, this.camera3, this.scene);
-      r.setRenderTarget(was);
-      later(next);
+    return tasks;
+  }
+
+  /** Run `tasks` in idle slices (each returns true when finished; it is given the slice's deadline) while `going()`, then `onDone`. */
+  _idleRun(tasks, going, onDone) {
+    const later = f => (globalThis.requestIdleCallback ? globalThis.requestIdleCallback(f, { timeout: 100 }) : setTimeout(f, 16));
+    const run = idle => {
+      if (!going()) return;
+      const until = performance.now() + Math.max(5, idle?.timeRemaining?.() ?? 10);
+      while (tasks.length && performance.now() < until) if (tasks[0](until)) tasks.shift();
+      if (tasks.length) later(run);
+      else onDone?.();
     };
-    later(next);
+    later(run);
+  }
+
+  /** The streets filled before the first frame: two seconds of traffic and people, a step at a time, then the parked cars. */
+  *fillStreets() {
+    for (let i = 0; i < 40; i++) { this.traffic?.update(0.05); this.peds?.update(0.05); yield; }
+    if (this.parked) { this.parked.t = 0; this.parked.update(1); }
+  }
+
+  /** Stand the player at a spot, the camera behind and the streets as seen from there, as play would begin. */
+  _standAt(s) {
+    const P = this.player, h = P.human;
+    P.teleport(s.x, s.z, s.heading);
+    h.x = P.x; h.y = P.y; h.z = P.z; h.yaw = P.heading;
+    this.camera.update(0, this.input, { human: h, speed: 0, heading: P.heading, groundY: P.groundY });
+    this.world.chunks.showFrom(s.x, s.z);
   }
 
   // ---------------------------------------------------------------- helpers for actors
@@ -278,15 +347,6 @@ export class Game {
       if (d < bd) { bd = d; best = v; }
     }
     return best;
-  }
-
-  carjack(v, player) {
-    const h = this.vehicles.ejectDriver(v);
-    if (!h) return;
-    const door = this.vehicles.doorWorld(v);
-    h.x = door.x; h.z = door.z; h.pose = 'lie';
-    this.peds?.adoptEjected(h, v, player);
-    this.onCarjack?.(v);
   }
 
   pushOutOfVehicles(actor, r) {
@@ -305,7 +365,7 @@ export class Game {
       actor.x += nx * d; actor.z += nz * d;
       const spd = speedOf(v);
       if (spd > 4 && actor.knockDown && actor === this.player) {
-        actor.damage(spd * 2.2, 'vehicle');
+        actor.damage(spd * 2.2, 'vehicle', v);
         actor.knockDown(v.vx * 0.6 + nx * 3, v.vz * 0.6 + nz * 3, 1.4);
       }
     }
@@ -324,7 +384,7 @@ export class Game {
   frame(fixedDt, skipRender = false) {
     this._frameStart = performance.now();
     const raw = fixedDt ?? this.clock.getDelta();
-    const dt = Math.min(raw, 1 / 20);
+    const real = Math.min(raw, 1 / 20), dt = real * (this.timeScale ?? 1);
     if (fixedDt === undefined) {
       this.quality.sample(raw, this);
       const pf = this.perf;
@@ -332,23 +392,34 @@ export class Game {
       if (pf.t >= 0.5) { pf.fps = pf.n / pf.t; pf.ms = (pf.t / pf.n) * 1000; pf.worstMs = pf.worst * 1000; pf.n = pf.t = pf.worst = 0; }
     }
     const input = this.input;
-    input.update(dt);
+    input.update(real);
+    // The RETRY / QUIT card reads its keys first: Esc or Start there quits the card, never pauses.
+    this.retryCard?.update(real);
+    // The Jugaad Garage menu reads Esc / A / B before they are dropped; a pause press closes it instead of pausing.
+    if (this.garageMenu?.open) {
+      this.garageMenu.update(real);
+      const s = input.state;
+      s.moveX = s.moveY = s.throttle = s.steer = 0; s.brake = this.player.vehicle ? 1 : 0; s.handbrake = false;
+      for (const a of CUTSCENE_DROPS) input.events.delete(a);
+      input.events.delete('pause'); input.events.delete('map');
+    }
     // Menus: Esc pauses, M opens the map, and either closes the menu again.
     if (this.started && this.pause && !this.respawning) {
       if (input.pressed('pause')) this.pause.toggle(this.pause.tab);
       if (input.pressed('map')) this.pause.open ? this.pause.close() : this.pause.openMenu('map');
     }
     document.body.classList.toggle('cutscene', Boolean(this.cutscene));
-    if (this.cutscene) {
-      // Scripted moments: the player stands still and the camera tells the story.
+    if (this.cutscene || this.retryCard?.open) {
+      // Scripted moments (and the retry card): the player stands still and the camera tells the story.
       const s = input.state;
       s.moveX = s.moveY = s.throttle = s.steer = 0; s.brake = this.player.vehicle ? 1 : 0; s.handbrake = false;
-      for (const a of ['enter', 'attack', 'jump', 'action', 'job']) input.events.delete(a);
+      for (const a of CUTSCENE_DROPS) input.events.delete(a);
     }
     if (!this.paused) {
       this.time += dt;
       this.energy = Math.max(0, this.energy - dt);
       this.player.update(dt, input);
+      this.weapons?.update(dt, input);
       if (this.player.vehicle) this.controls.set(this.player.vehicle, this.player.controls);
       // Everything that drives a vehicle writes its controls before physics reads them.
       this.traffic?.update(dt);
@@ -356,6 +427,7 @@ export class Game {
       this.stands?.update(dt);
       this.markets?.update(dt);
       this.police?.update(dt);
+      this.nakabandi?.update(dt);
       this.missions?.update(dt);
       this.hooks?.forEach(f => f(dt));
       this.vehicles.step(dt, this.controls);
@@ -364,8 +436,13 @@ export class Game {
       this.animals?.update(dt);
     }
     this.touch?.update();
+    this.lifecycle?.update();
+    this.weaponWheel?.update(real);
+    // The mouse wheel picks weapons on foot (the camera zoom is V): input reads this when it turns.
+    input.weaponScroll = this.player.state === 'foot';
     const subject = this.player.vehicle ? { vehicle: this.player.vehicle, groundY: this.player.vehicle.y } : { human: this.player.human, speed: this.player.speed, heading: this.player.heading, sprinting: this.player.sprinting, groundY: this.player.groundY };
-    if (this.paused) input.look.x = input.look.y = 0;
+    // Paused, or picking on the weapon wheel: the drag or the stick picks, it doesn't turn the camera.
+    if (this.paused || this.weapons?.wheelOpen) input.look.x = input.look.y = 0;
     this.camera.update(this.paused ? 0 : dt, input, subject);
     this.audio?.update(dt, this);
     input.endFrame();
@@ -382,12 +459,13 @@ export class Game {
     const focus = this.player.pos;
     // Stream with what the frame can spare: up to 4 ms, less when frames are already long.
     if (stream) w.chunks.update(focus.x, focus.z, this.started ? clamp(13 - this._frameMs, 1, 4) : 30);
-    w.sky.update(dt, focus);
+    w.sky.update(dt, focus, !this.started && dt === 0);
     this.signals?.update(dt, this.time);
     w.sky.placeDome(cam);
     w.rivers.update(dt);
     w.cityUniforms.uNight.value = w.sky.night;
     w.cityUniforms.uWet.value = w.sky.wet;
+    w.cityUniforms.uRain.value = w.sky.w.rain;
     w.cityUniforms.uTime.value += dt;
     w.chunks.setNight(w.sky.night);
     this.vehicles.night = w.sky.night;
@@ -395,10 +473,17 @@ export class Game {
     // a static one would leave their shadows behind as they move.
     const q = this.quality.settings, casters = q.dynamicShadows ? w.sky.shadowBox : NO_SHADOW_BOX;
     this.humans.blobsOn = !q.dynamicShadows;
+    this.humans.rain = w.sky.w.rain;
     this.humans.nearRadius = q.nearRadius; this.humans.nearMax = q.nearPeople;
     this.vehicles.render(dt, cam.position, casters);
     this.humans.update(dt, cam.position, casters, cam);
-    this.effects?.update(dt, cam, { rain: w.sky.weather === 'rain' ? w.sky.w.grey : 0 });
+    if (this.started) this.effects?.footfalls(dt, this.player, w.sky.wet, this.audio);
+    this.weaponFx?.update(dt);
+    this.nakabandiFx?.update(dt);
+    this.effects?.update(dt, cam, {
+      rain: w.sky.w.rain, night: w.sky.night, low: this.quality.tier === 'low',
+      heightPx: (this.post.enabled && this.post.rt?.height) || this.renderer.domElement.height,
+    });
     // Shadows: static city refreshed as the focus moves; dynamic actors on high settings.
     if (q.shadows > 0) {
       // Moving shadows refresh every other frame: half the cost, and nobody can tell.
@@ -407,7 +492,8 @@ export class Game {
         this.renderer.shadowMap.needsUpdate = true; this.shadowAt.copy(cam.position); this._sunTick = 0;
       }
     }
-    this.hud?.update(dt);
+    // The HUD's timers keep real time through slow motion.
+    this.hud?.update(dt && this.timeScale > 0 ? dt / this.timeScale : dt);
     this.post.render(this.scene, cam, dt);
     // How long a frame takes besides streaming (smoothed), for the streaming budget.
     if (this._frameStart) {

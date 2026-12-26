@@ -5,11 +5,12 @@
 // instead: the same blocks in the same paint and windows, without the details
 // that are a pixel or two at that distance.
 import * as THREE from 'three';
-import { Geo, setBounds } from './geo.js';
+import { Geo } from './geo.js';
+import { wireGeometry } from './wires.js';
 import { CHUNK, GROUND_CELL, valleyDepth, STYLE, PROP, ZONE, FOOTPATH_W, WALK_Y, PUMP_HW, PUMP_HD, BENCH } from './citygen.js';
-import { ROW, TILE, SIGN_COLS } from './atlas.js';
+import { ROW, TILE, SHOP_SIGNS, SIGN_COLS, PAVER_REPEAT_M } from './atlas.js';
 import { rng, hash2, clamp, hashFloat, smoothstep } from '../core/math.js';
-import { MEDIAN_W, SOLID_BELOW } from './roadnet.js';
+import { MEDIAN_W, SOLID_BELOW, ROAD_Y, PAD_Y } from './roadnet.js';
 import { medianRuns } from './colliders.js';
 import { buildAirfieldPiece } from './airfield.js';
 import { buildPlace } from './landmarks.js';
@@ -17,10 +18,8 @@ import { FoliageGeo, LEAF } from './foliage.js';
 import { BUMP_LEN, humpAt } from './roadbumps.js';
 
 const FLOOR = 3.2;
-const ROAD_Y = [0.07, 0.068, 0.066, 0.064, 0.062, 0.06];
-const PAD_Y = 0.074;
 // Chunks within this many metres of the player are built at once, budget or not.
-const RUSH = 48;
+export const RUSH = 48;
 // A build slice hands control back after about this long (between buildings, trees or props).
 const SLICE_MS = 0.75;
 // Levels of detail. A chunk is built close-up when its near side comes within NEAR_D metres,
@@ -28,6 +27,9 @@ const SLICE_MS = 0.75;
 // drops it for good half a chunk further out.
 export const NEAR = 0, FAR = 1;
 const NEAR_D = 150, FAR_D = 190;
+
+/** How far (x, z) is from a chunk's square (0 standing on it). */
+const gapTo = (cx, cz, x, z) => Math.hypot(Math.max(cx * CHUNK - x, 0, x - (cx + 1) * CHUNK), Math.max(cz * CHUNK - z, 0, z - (cz + 1) * CHUNK));
 
 /** One chunk's builds: a close-up and a far level, each a group of meshes, either still to come. */
 class Chunk {
@@ -69,11 +71,11 @@ export class ChunkManager {
     // Everything here was built last time and the player has hardly moved: nothing to do.
     const idle = this._idle;
     if (idle && !this.job && idle.r === r && Math.abs(x - idle.x) < 8 && Math.abs(z - idle.z) < 8) { this.lastMs = 0; return 0; }
+    this._prep = null; // a chunk half-built ahead of play gives way: the builders are shared
     this.x = x; this.z = z;
     const cx0 = Math.floor((x - r) / C), cx1 = Math.floor((x + r) / C);
     const cz0 = Math.floor((z - r) / C), cz1 = Math.floor((z + r) / C);
-    // How far (x, z) is from a chunk's square (0 standing on it).
-    const gap = (cx, cz) => Math.hypot(Math.max(cx * C - x, 0, x - (cx + 1) * C), Math.max(cz * C - z, 0, z - (cz + 1) * C));
+    const gap = (cx, cz) => gapTo(cx, cz, x, z);
     const want = [];
     for (let cx = cx0; cx <= cx1; cx++) {
       for (let cz = cz0; cz <= cz1; cz++) {
@@ -160,20 +162,53 @@ export class ChunkManager {
     });
   }
 
+  /**
+   * Build the ground right around (x, z), where play is about to start, ahead of time: in
+   * slices, until `deadline`, while nothing else streams (the menu). The first update there
+   * then has nothing to build at once. It drops nothing; that update tidies up. True once
+   * it is all built.
+   */
+  prepare(x, z, deadline) {
+    const C = CHUNK;
+    for (;;) {
+      if (!this._prep) {
+        let best = null;
+        for (let cx = Math.floor((x - RUSH) / C); cx <= Math.floor((x + RUSH) / C); cx++) {
+          for (let cz = Math.floor((z - RUSH) / C); cz <= Math.floor((z + RUSH) / C); cz++) {
+            const gap = gapTo(cx, cz, x, z);
+            if (gap < RUSH && !this.chunks.get(`${cx},${cz}`)?.levels[NEAR] && !(best && best.gap <= gap)) best = { cx, cz, gap };
+          }
+        }
+        if (!best) return true;
+        this.job = null; // its shared builders are about to be reused
+        this._prep = this._steps(`${best.cx},${best.cz}`, best.cx, best.cz, NEAR);
+      }
+      if (this._prep.next().done) this._prep = null;
+      if (performance.now() > deadline) return false;
+    }
+  }
+
+  /** Show each chunk at the level it has from (x, z), as the first update there will (to draw it ahead of play). */
+  showFrom(x, z) {
+    this.x = x; this.z = z;
+    for (const ch of this.chunks.values()) this._pick(ch, this._dist(ch.cx, ch.cz));
+  }
+
   _dispose(key, ch) {
     for (const lod of [NEAR, FAR]) if (ch.levels[lod]) this._drop(ch, lod);
     this.chunks.delete(key);
   }
 
   setNight(n) {
-    this.mat.pools.opacity = clamp(n * 0.9, 0, 0.72);
+    // Additive spill accumulates where the shop lights meet street lamps.
+    this.mat.pools.opacity = clamp(n * 0.21, 0, 0.19);
     this.night = n;
     for (const ch of this.chunks.values()) for (const level of ch.levels) if (level?.pools) level.pools.visible = n > 0.02;
   }
 
   /** Build one chunk at once (loading screen, tools). */
   _build(key, cx, cz, lod = NEAR) {
-    this.job = null; // its shared builders are about to be reused
+    this.job = this._prep = null; // their shared builders are about to be reused
     for (const _ of this._steps(key, cx, cz, lod));
   }
 
@@ -220,10 +255,9 @@ export class ChunkManager {
     let pools = null;
     if (!pg.empty) { pools = new THREE.Mesh(pg.build(), this.mat.pools); pools.matrixAutoUpdate = false; pools.renderOrder = 2; meshes.push(pools); }
     if (wires.length) {
-      const geo = new THREE.BufferGeometry();
-      geo.setAttribute('position', new THREE.Float32BufferAttribute(wires, 3));
-      setBounds(geo, geo.attributes.position.array);
-      const l = new THREE.LineSegments(geo, this.mat.wires); l.matrixAutoUpdate = false; meshes.push(l);
+      const cables = new THREE.Mesh(wireGeometry(wires), this.mat.wires);
+      cables.matrixAutoUpdate = false;
+      meshes.push(cables);
     }
     const group = new THREE.Group();
     group.matrixAutoUpdate = false;
@@ -299,14 +333,24 @@ function buildGround(ctx) {
 }
 
 // ------------------------------------------------------------------ roads
-function roadTile(city, net, road) {
-  const type = net.type[road], w = net.width[road];
-  const p = net.pointAt(road, net.length[road] / 2, roadTile._p || (roadTile._p = {}));
-  const zone = city.zoneAt(p.x, p.z);
-  if (w <= 5) return (hash2(road, 3) & 3) !== 0 && zone !== ZONE.RURAL ? TILE.CONCRETE_ROAD : TILE.ASPHALT;
-  if (type >= 4) return zone === ZONE.RURAL ? TILE.ASPHALT : TILE.ASPHALT_DASH;
-  if (w >= 9) return TILE.ASPHALT_MAIN;
-  return TILE.ASPHALT_DASH;
+// Every road, junction pad and deck is the same asphalt; the lane markings are drawn by the city
+// shader (citymat.js, mode 3) from per-vertex data: uv = metres across from the left edge and
+// metres along; tint r = carriageway width in dm, g = these flags, b = how fresh the paint is.
+const MARK = { BROKEN: 1, SOLID: 2, DOUBLE_YELLOW: 3, ONEWAY: 4, MEDIAN_L: 8, MEDIAN_R: 16, EDGES: 32, TWO_LANES: 64 };
+const PAINT = [235, 225, 205, 190, 165, 130]; // by ROAD_TYPES index: trunks freshly painted, lanes worn
+function roadMarks(net, road, divided, ms) {
+  const w = net.width[road];
+  let f = 0;
+  if (net.oneway[road]) {
+    f |= MARK.ONEWAY;
+    if (divided) f |= ms > 0 ? MARK.MEDIAN_L : MARK.MEDIAN_R; // ms +1: the median is on the left (u = 0)
+    if (divided || w >= 6) f |= MARK.EDGES;
+  } else {
+    if (net.lanes[road] === 2) f |= MARK.TWO_LANES | MARK.DOUBLE_YELLOW;
+    else f |= w >= 9 ? MARK.SOLID : MARK.BROKEN;
+    if (w >= 8) f |= MARK.EDGES;
+  }
+  return f;
 }
 
 function buildRoads(ctx, data) {
@@ -334,7 +378,6 @@ const medianP = {}, medianQ = {};
 function roadPiece(ctx, road, i, sa, sb, s0, s1, p, q) {
   const { g, city, net } = ctx;
   const w = net.width[road], hw = w / 2, len = net.length[road];
-  const tile = roadTile(city, net, road);
   // Mitred offsets at interior vertices keep curves seamless.
   const start = net.ptStart[road], end = net.ptStart[road + 1] - 1;
   const off0 = offsetAt(net, road, i, sa > net.cum[i] + 1e-3, start, end, sa, p);
@@ -342,19 +385,25 @@ function roadPiece(ctx, road, i, sa, sb, s0, s1, p, q) {
   // Edges left and right of a->b at each end: a carriageway of a divided road stops at its median.
   const e0 = [net.edgeAt(road, sa, 1), net.edgeAt(road, sa, -1)], e1 = [net.edgeAt(road, sb, 1), net.edgeAt(road, sb, -1)];
   const d0 = net.deckAt(road, sa), d1 = net.deckAt(road, sb), y = ROAD_Y[net.type[road]] ?? 0.06;
-  g.setTint(0xffffff, road & 255).setTile(tile[0], tile[1], 1, 3);
-  const a = g.v(p.x + off0.nx * e0[0], y + d0, p.z + off0.nz * e0[0], 0, sa / FLOOR);
-  const b = g.v(p.x - off0.nx * e0[1], y + d0, p.z - off0.nz * e0[1], 1, sa / FLOOR);
-  const c = g.v(q.x - off1.nx * e1[1], y + d1, q.z - off1.nz * e1[1], 1, sb / FLOOR);
-  const d = g.v(q.x + off1.nx * e1[0], y + d1, q.z + off1.nz * e1[0], 0, sb / FLOOR);
-  // a,b at sa (left, right), c,d at sb (right, left): this order faces up.
-  g.quad(a, b, c, d);
   // The median side of a divided road (+1 left of a->b, -1 right), where the other carriageway runs alongside.
   const ms = net.oneway[road] ? -net.oneway[road] : 0, mk = ms > 0 ? 0 : 1;
   const divided = ms !== 0 && (e0[mk] < hw - 0.05 || e1[mk] < hw - 0.05);
+  // uv in metres (across from the left edge, along); the tint carries width, markings and paint age.
+  const W0 = e0[0] + e0[1], W1 = e1[0] + e1[1];
+  const marks = roadMarks(net, road, divided, ms);
+  const paint = Math.max(60, (PAINT[net.type[road]] ?? 150) - (hash2(road, 7) & 31));
+  const tint = W => (Math.min(255, Math.round(W * 10)) << 16) | (marks << 8) | paint;
+  g.setTile(TILE.ASPHALT[0], TILE.ASPHALT[1], 1, 3).setTint(tint(W0), road & 255);
+  const a = g.v(p.x + off0.nx * e0[0], y + d0, p.z + off0.nz * e0[0], 0, sa);
+  const b = g.v(p.x - off0.nx * e0[1], y + d0, p.z - off0.nz * e0[1], W0, sa);
+  g.setTint(tint(W1), road & 255);
+  const c = g.v(q.x - off1.nx * e1[1], y + d1, q.z - off1.nz * e1[1], W1, sb);
+  const d = g.v(q.x + off1.nx * e1[0], y + d1, q.z + off1.nz * e1[0], 0, sb);
+  // a,b at sa (left, right), c,d at sb (right, left): this order faces up.
+  g.quad(a, b, c, d);
   if (net.bridge[road] || d0 > 0.05 || d1 > 0.05) buildBridgeSpan(ctx, p, q, off0, off1, e0, e1, divided ? ms : 0, d0, d1);
   else {
-    if (city.footpathAt(i)) buildFootpaths(ctx, p, q, off0, off1, hw, divided ? [-ms] : [1, -1]);
+    if (city.footpathAt(i)) buildFootpaths(ctx, p, q, off0, off1, hw, divided ? [-ms] : [1, -1], road, sa, sb);
     // The median, along the runs colliders.js makes solid (none where it would stand in another
     // road's lane), with an end where one stops short along the road.
     const runs = medianRuns(net)[road], from = net.trimStart(road) + 0.01, to = len - net.trimEnd(road) - 0.01;
@@ -552,16 +601,22 @@ function zebra(ctx, p, off, edges, dir, s) {
   const back = 0.8, depth = 3;
   const ax = p.x + ux * back, az = p.z + uz * back;
   const bx = ax + ux * depth, bz = az + uz * depth;
-  g.setTint(0xffffff, 0).setTile(TILE.ZEBRA[0], TILE.ZEBRA[1], 1, 2);
+  // Real painted bars on the road's own asphalt (IRC: 0.5 m bars, 0.5 m gaps), centred across it.
   const y = PAD_Y + 0.004;
-  const wl = edges[0] * 0.96, wr = edges[1] * 0.96;
-  const v0 = g.v(ax + nx * wl, y, az + nz * wl, 0, 0), v1 = g.v(ax - nx * wr, y, az - nz * wr, 1, 0);
-  const v2 = g.v(bx - nx * wr, y, bz - nz * wr, 1, 1), v3 = g.v(bx + nx * wl, y, bz + nz * wl, 0, 1);
-  // Facing up regardless of dir.
-  if (dir > 0) g.quad(v0, v1, v2, v3); else g.quad(v0, v3, v2, v1);
+  g.color(0xe4e1d8, 0);
+  const wl = edges[0] - 0.3, wr = edges[1] - 0.3, bar = 0.5, gap = 0.5;
+  const total = wl + wr, n = Math.max(1, Math.floor((total + gap) / (bar + gap)));
+  const from = -wr + (total - (n * (bar + gap) - gap)) / 2; // lateral offset, + to the left
+  for (let k = 0; k < n; k++) {
+    const l0 = from + k * (bar + gap), l1 = l0 + bar;
+    const v0 = g.v(ax + nx * l1, y, az + nz * l1), v1 = g.v(ax + nx * l0, y, az + nz * l0);
+    const v2 = g.v(bx + nx * l0, y, bz + nz * l0), v3 = g.v(bx + nx * l1, y, bz + nz * l1);
+    // Facing up regardless of dir.
+    if (dir > 0) g.quad(v0, v1, v2, v3); else g.quad(v0, v3, v2, v1);
+  }
 }
 
-function buildFootpaths(ctx, p, q, o0, o1, hw, sides) {
+function buildFootpaths(ctx, p, q, o0, o1, hw, sides, road, sa, sb) {
   const { g } = ctx;
   const width = FOOTPATH_W;
   for (const side of sides) {
@@ -569,9 +624,11 @@ function buildFootpaths(ctx, p, q, o0, o1, hw, sides) {
     const ax = p.x + o0.nx * i0, az = p.z + o0.nz * i0, bx = q.x + o1.nx * i0, bz = q.z + o1.nz * i0;
     const cx = q.x + o1.nx * i1, cz = q.z + o1.nz * i1, dx = p.x + o0.nx * i1, dz = p.z + o0.nz * i1;
     const len = Math.hypot(bx - ax, bz - az);
-    // Paver top.
-    g.setTint(0xffffff, 0).setTile(TILE.PAVERS[0], TILE.PAVERS[1], 1, 4);
-    const a = g.v(ax, WALK_Y, az), b = g.v(bx, WALK_Y, bz), c = g.v(cx, WALK_Y, cz), d = g.v(dx, WALK_Y, dz);
+    // The paving courses follow the street round bends and across chunk boundaries.
+    g.setTint(0xffffff, (road * 37 + side * 11) & 255).setTile(...TILE.PAVERS, 1, 5);
+    const u0 = sa / PAVER_REPEAT_M, u1 = sb / PAVER_REPEAT_M, v = width / PAVER_REPEAT_M;
+    const a = g.v(ax, WALK_Y, az, u0, 0), b = g.v(bx, WALK_Y, bz, u1, 0);
+    const c = g.v(cx, WALK_Y, cz, u1, v), d = g.v(dx, WALK_Y, dz, u0, v);
     if (side > 0) g.quad(a, b, c, d); else g.quad(a, d, c, b);
     // Kerb face, painted black and yellow, facing the road.
     g.setTile(TILE.KERB[0], TILE.KERB[1], 1, 1);
@@ -683,7 +740,7 @@ function buildJunction(ctx, j) {
     if (net.ra[r] === j && net.rb[r] === j) break;
   }
   pts.sort((a, b) => Math.atan2(a[1] - jz, a[0] - jx) - Math.atan2(b[1] - jz, b[0] - jx));
-  g.setTint(0xffffff, 0).setTile(TILE.ASPHALT[0], TILE.ASPHALT[1], 1, 4);
+  g.setTint(0x000000, 0).setTile(TILE.ASPHALT[0], TILE.ASPHALT[1], 1, 3); // the roads' own asphalt; width 0: no markings
   const c = g.v(jx, PAD_Y + lift, jz);
   const ids = pts.map(([x, z]) => g.v(x, PAD_Y + lift, z));
   for (let i = 0; i < ids.length; i++) {
@@ -793,7 +850,7 @@ function skirt(ctx, X, Z, hw, hd, on, width = 1.1, slope = false) {
 
 // ------------------------------------------------------------------ buildings
 const RES_ROWS = { [STYLE.HOUSE]: ROW.RES, [STYLE.SHOPHOUSE]: ROW.RES, [STYLE.APARTMENT]: ROW.BALCONY, [STYLE.OLD]: ROW.OLD, [STYLE.COMMERCIAL]: ROW.MODERN, [STYLE.INSTITUTION]: ROW.MODERN, [STYLE.SHED]: ROW.BLANK, [STYLE.HUT]: ROW.BLANK, [STYLE.UNFINISHED]: ROW.BLANK };
-const AWNINGS = [0x2f6fb5, 0x2e8b57, 0xe67e22, 0xc0392b, 0x1f9aa8, 0xf1c40f, 0x7d3c98];
+const AWNINGS = [0x3d6781, 0x44715d, 0xaf7548, 0x904f45, 0x3c7979, 0xb59855, 0x7b6676];
 
 /**
  * A building on its lot. From afar (ctx.far) the same block in the same paint and windows,
@@ -983,20 +1040,33 @@ function buildLot(ctx, i) {
       const cloth = mix(r.pick(AWNINGS), 0x8a8a84, 0.3);
       if (!far) {
         const y0 = 3.0, y1 = 2.66, out = 1.1;
-        const A0 = [X(-sw, -hd), Z(-sw, -hd)], B0 = [X(sw, -hd), Z(sw, -hd)], C0 = [X(sw, -hd - out), Z(sw, -hd - out)], D0 = [X(-sw, -hd - out), Z(-sw, -hd - out)];
-        g.color(cloth, 0);
-        g.quad(g.v(A0[0], y0, A0[1]), g.v(B0[0], y0, B0[1]), g.v(C0[0], y1, C0[1]), g.v(D0[0], y1, D0[1]));
-        // Underside a little lighter: sun through the cloth.
-        g.color(mix(cloth, 0xfff2d8, 0.35), 0);
-        g.quad(g.v(A0[0], y0 - 0.01, A0[1]), g.v(D0[0], y1 - 0.01, D0[1]), g.v(C0[0], y1 - 0.01, C0[1]), g.v(B0[0], y0 - 0.01, B0[1]));
-        g.color(cloth, 0);
-        // Valance along the front edge and two steel brackets.
-        g.box(X(0, -hd - out), y1 - 0.16, Z(0, -hd - out), sw, 0.16, 0.012, rot);
+        const striped = (seed & 3) !== 0;
+        const panels = Math.min(16, Math.max(4, Math.round(sw * 2 / (striped ? 0.56 : 1.4))));
+        const v = (x, y, z) => g.v(X(x, z), y, Z(x, z));
+        const tip = -hd - out;
+        for (let j = 0; j < panels; j++) {
+          const t0 = j / panels, t1 = (j + 1) / panels;
+          const x0 = sw * (2 * t0 - 1), x1 = sw * (2 * t1 - 1);
+          // Cloth sags between the shop wall and its front rail. The valance
+          // hangs independently, with a shallow scallop at every stitched hem.
+          const sag0 = 0.06 * Math.sin(t0 * Math.PI), sag1 = 0.06 * Math.sin(t1 * Math.PI);
+          const e0 = y1 - sag0, e1 = y1 - sag1;
+          const color = striped && j % 2 ? mix(cloth, 0xd9cdb1, 0.74) : cloth;
+          g.color(color);
+          g.quad(v(x0, y0, -hd), v(x1, y0, -hd), v(x1, e1, tip), v(x0, e0, tip));
+          g.color(mix(color, 0xbcb093, 0.18));
+          g.quad(v(x0, e0, tip), v(x1, e1, tip), v(x1, y0, -hd), v(x0, y0, -hd));
+          g.color(mix(color, 0x857762, 0.12));
+          const left = v(x0, e0, tip), right = v(x1, e1, tip);
+          const bl = v(x0, e0 - 0.12, tip), br = v(x1, e1 - 0.12, tip);
+          const mid = v((x0 + x1) / 2, (e0 + e1) / 2 - (striped ? 0.165 : 0.14), tip);
+          g.tri(right, bl, left); g.tri(right, mid, bl); g.tri(right, br, mid);
+        }
         g.color(0x3a3d3f, 0);
         for (const bx2 of [-sw + 0.3, sw - 0.3]) g.beam(X(bx2, -hd), y0 - 0.55, Z(bx2, -hd), X(bx2, -hd - out * 0.6), y0 - (y0 - y1) * 0.6 - 0.03, Z(bx2, -hd - out * 0.6), 0.018);
       }
     }
-    const slot = (seed >>> 8) % 32;
+    const slot = (seed >>> 8) % SHOP_SIGNS.length;
     const col = slot % SIGN_COLS, row = Math.floor(slot / SIGN_COLS);
     if (!far) {
       sg.setTint(0xffffff, 0).setTile(col, row, 1, 2);
@@ -1051,18 +1121,29 @@ function frontage(ctx, i, ax, az, bx, bz, len, groundRow, top, r) {
   const X = (lx, lz) => x + lx * c + lz * s, Z = (lx, lz) => z - lx * s + lz * c;
   const bays = Math.max(1, Math.round(len / FLOOR)), bw = len / bays;
   const shop = groundRow === ROW.SHOP;
+  const seed = L.seed[i], paint = L.color[i];
+  const stock = shop && SHOP_SIGNS[(seed >>> 8) % SHOP_SIGNS.length][2];
+  const entrance = bays > 1 ? (seed >>> 3) % bays : -1;
   const door = shop ? -1 : r.int(0, bays - 1);
   const dx = (bx - ax) / len, dz = (bz - az) / len;
   for (let k = 0; k < bays; k++) {
-    let col, row = groundRow;
-    if (shop) col = r.chance(0.14) ? 7 : r.int(0, 6);
+    let col, row = groundRow, shutterDrop = 0;
+    if (shop) {
+      col = r.chance(0.14) ? 7 : stock;
+      if (col !== 7) shutterDrop = r.range(0.04, 0.39);
+    }
     else if (k === door) { row = ROW.GROUND; col = 0; }
     else if (groundRow === ROW.GROUND) col = r.pick([3, 3, 3, 3, 2, 4, 7]);
     else col = r.int(0, 7);
-    g.setTile(col, row, 1, 1);
+    if (shop && col !== 7 && !ctx.far) {
+      shopBay(g, X, Z, hw - bw * k, bw, -hd, paint, seed, col, k === entrance, shutterDrop);
+      continue;
+    }
+    g.setTint(paint, seed).setTile(col, row, 1, 1);
     const x0 = ax + dx * bw * k, z0 = az + dz * bw * k, x1 = ax + dx * bw * (k + 1), z1 = az + dz * bw * (k + 1);
     g.wall(x0, z0, x1, z1, 0, top, k, k + 1, 0, top / FLOOR);
   }
+  g.setTint(paint, seed);
   if (ctx.far || (!shop && !(L.flags[i] & 1024))) return;
   g.setTint(mix(L.color[i], 0x6b6359, 0.5), L.seed[i] & 255).setTile(TILE.COMPOUND[0], TILE.COMPOUND[1], 1, 1);
   if (shop) {
@@ -1074,6 +1155,75 @@ function frontage(ctx, i, ax, az, bx, bz, len, groundRow, top, r) {
     const t = (door + 0.5) / bays, lx = hw - 2 * hw * t; // front runs from +hw to -hw
     if (room > 0.3) g.box(X(lx, -hd - 0.22), 0, Z(lx, -hd - 0.22), 0.7, 0.12, 0.22, rot, FLOOR);
     g.box(X(lx, -hd - 0.27), 2.62, Z(lx, -hd - 0.27), 0.8, 0.08, 0.27, rot, FLOOR, true, true);
+  }
+}
+
+// The shop tile is cut at the shutter guides. The lintel stays on the street
+// wall, the merchandise moves behind it, and the reveals close the opening.
+function shopBay(g, X, Z, right, width, front, paint, seed, col, entrance, shutterDrop) {
+  const left = right - width, trim = width * 0.045;
+  const a = right - trim, b = left + trim, floor = 0.30, head = 2.47;
+  const rear = front + (entrance ? 1.05 : 0.82);
+  const vertex = (x, y, z) => g.v(X(x, z), y, Z(x, z));
+  const wall = (x0, x1, z, lo, hi, u0, u1) =>
+    g.wall(X(x0, z), Z(x0, z), X(x1, z), Z(x1, z), lo, hi, u0, u1, lo / FLOOR, hi / FLOOR);
+  g.setTint(paint, seed).setTile(col, ROW.SHOP, 1, 1);
+  wall(right, left, front, head, FLOOR, 0, 1);
+  wall(right, a, front, 0, head, 0, 0.045);
+  wall(b, left, front, 0, head, 0.955, 1);
+  if (!entrance) wall(a, b, rear, floor, head, 0.045, 0.955);
+  g.setTile(7, ROW.SHOP, 1, 1);
+  wall(a, b, front + 0.009, head - shutterDrop, head, 0.045, 0.955);
+
+  g.color(mix(paint, 0x676457, 0.66));
+  g.quad(vertex(a, floor, front), vertex(a, floor, rear), vertex(a, head, rear), vertex(a, head, front));
+  g.quad(vertex(b, floor, rear), vertex(b, floor, front), vertex(b, head, front), vertex(b, head, rear));
+  g.color(0x6e685c);
+  g.quad(vertex(a, head, front), vertex(a, head, rear), vertex(b, head, rear), vertex(b, head, front));
+  g.color(0x9c907c);
+  g.quad(vertex(a, floor, front), vertex(b, floor, front), vertex(b, floor, rear), vertex(a, floor, rear));
+  wall(a, b, front, 0, floor, 0, 1);
+
+  if (entrance) {
+    // A partly open steel-and-glass sliding door with a shadowed passage
+    // behind it. Both leaves and the handle sit at their own depths.
+    g.color(0x4d483d);
+    wall(a, b, rear, floor, head, 0, 1);
+    // A glimpse of the adjoining stockroom keeps the open half from reading
+    // as a painted black rectangle when the frontage is viewed head-on.
+    g.setTint(paint, seed).setTile(col, ROW.SHOP, 1, 1);
+    wall(b + (a - b) * 0.42, b + 0.09, rear - 0.008, floor + 0.11, 2.30, 0.53, 0.88);
+    const frame = front + 0.38, mid = b + (a - b) * 0.55;
+    g.color(0x606a62);
+    wall(a, mid, frame, floor + 0.04, head - 0.04, 0, 1);
+    g.color(0x849184);
+    wall(a - 0.07, mid + 0.06, frame - 0.008, 0.99, head - 0.10, 0, 1);
+    g.color(0xadad9b);
+    wall(mid + 0.06, mid, frame - 0.01, floor, head, 0, 1);
+    wall(a, mid, frame - 0.01, 1.01, 1.055, 0, 1);
+    g.color(0x575b53);
+    wall(mid + 0.16, mid + 0.13, frame - 0.024, 1.15, 1.37, 0, 1);
+  } else if (col === 0) {
+    const sizes = [0.20, 0.23], grain = [0xb18c53, 0xbfae85];
+    for (let k = 0; k < 2; k++) {
+      const radius = sizes[k], x = a - 0.43 - k * 0.54, z = front + 0.27 + k * 0.1;
+      const wx = X(x, z), wz = Z(x, z);
+      g.color(k ? 0xb19b76 : 0x9a8162);
+      g.lathe(wx, floor, wz, [[radius * 0.78, 0], [radius * 1.08, 0.17], [radius, 0.36], [radius * 1.08, 0.39]], 8);
+      g.color(grain[k]);
+      g.cyl(wx, floor + 0.389, wz, radius, 0.055, 8, radius * 0.42);
+    }
+  } else if (col === 1 || col === 2 || col === 5) {
+    // The lower strip of the painted tile belongs to the front of a raised
+    // display case. Giving it its own depth lets the shelves shift behind it.
+    const caseTop = col === 2 ? 0.69 : 0.94;
+    const z = front + 0.21, inset = 0.11;
+    g.setTint(paint, seed).setTile(col, ROW.SHOP, 1, 1);
+    wall(a - inset, b + inset, z, floor, caseTop, 0.055, 0.945);
+    g.color(col === 2 ? 0x898a77 : 0x858e80);
+    g.quad(vertex(a - inset, caseTop, z), vertex(b + inset, caseTop, z), vertex(b + inset, caseTop, rear), vertex(a - inset, caseTop, rear));
+    g.quad(vertex(b + inset, floor, z), vertex(b + inset, floor, rear), vertex(b + inset, caseTop, rear), vertex(b + inset, caseTop, z));
+    g.quad(vertex(a - inset, floor, rear), vertex(a - inset, floor, z), vertex(a - inset, caseTop, z), vertex(a - inset, caseTop, rear));
   }
 }
 

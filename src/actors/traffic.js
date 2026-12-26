@@ -172,8 +172,9 @@ export class Traffic {
       speed = Math.min(speed, stopFor(toLine));
     }
     const p = net.lanePoint(road, dir, s, net.laneOffset(road, lane, dir > 0 ? s : len - s), this._p);
-    // Keep clear of everything else.
+    // Keep clear of everything else, and of a police nakabandi.
     for (const o of g.vehicles.list) if (dist(o.x, o.z, p.x, p.z) < 9) return false;
+    for (const b of g.nakabandi?.blocks || []) if (b.state === 'up' && dist(b.x, b.z, p.x, p.z) < 25) return false;
     if (dist(p.x, p.z, focus.x, focus.z) < minD * 0.8) return false;
     const v = g.vehicles.spawn(type, p.x, p.z, p.heading, { role: 'traffic', seed: hash2(this.seed, 3) });
     v.ai = { road, dir, s, lane, speed, cruise, turn: null, wait: 0, blocked: 0, honk: r.range(4, 20), weave: type === 'bike' || type === 'scooter' ? r.range(-0.6, 0.6) : 0, dodge: 0, dodgeWant: 0 };
@@ -245,8 +246,14 @@ export class Traffic {
       consider(o.x, o.z, o.hd, o.role === 'player', facing < -0.3, across);
     }
     if (g.player.state !== 'driving' && Math.abs(g.player.y - v.y) < 2) consider(g.player.x, g.player.z, 0.6, true);
+    // A police nakabandi across the road (and its other carriageway): everyone stops short of it.
+    if (g.nakabandi?.blocks.length) g.nakabandi.forEachBlock(b => {
+      consider(b.x, b.z, 0.5, false, false, b.hw);
+      if (b.twin) consider(b.twin.x, b.twin.z, 0.5, false, false, net.width[b.twin.road] / 2);
+    });
     if (v.y < 1) {
-      g.peds?.forEachNear(v.x, v.z, 20, ped => { if (!ped.onRoadOk) consider(ped.h.x, ped.h.z, 0.5, false); });
+      // Not for the knocked out: a car can't steer round a body, and it would stand there till it went (two minutes in view).
+      g.peds?.forEachNear(v.x, v.z, 20, ped => { if (!ped.onRoadOk && ped.state !== 'dead') consider(ped.h.x, ped.h.z, 0.5, false); });
       g.animals?.forEachNear(v.x, v.z, 22, an => {
         // Its half-extent across our path: a cow sitting across the street blocks with its length.
         const c = Math.abs(Math.cos(an.heading - v.heading)), s = Math.abs(Math.sin(an.heading - v.heading));
@@ -320,6 +327,7 @@ export class Traffic {
     // Up and over a speed breaker, nose first.
     const fx = Math.sin(heading), fz = Math.cos(heading), half = v.spec.wheelbase / 2;
     const hf = B.heightAt(x + fx * half, z + fz * half), hr = B.heightAt(x - fx * half, z - fz * half);
+    v.deckY = y;
     v.y = y + (hf + hr) / 2;
     v.bumpPitch = Math.atan2(hf - hr, 2 * half);
     v.vx = (x - v.x) / Math.max(dt, 1e-4); v.vz = (z - v.z) / Math.max(dt, 1e-4);
@@ -328,16 +336,22 @@ export class Traffic {
     const dh = wrapAngle(heading - v.heading), turn = dh * clamp(dt * 10, 0, 1);
     v.heading = wrapAngle(v.heading + turn);
     v.w = 0;
-    v.steer = clamp(dh * 3, -0.5, 0.5);
-    v.wheelSpin += (a.speed / (v.spec.wheelR || 0.3)) * dt;
-    v.braking = a.speed < a.cruise * 0.5 && a.speed > 0.2;
-    if (v.spec.two) v.lean = clamp(v.steer * 0.8 * Math.min(1, a.speed / 6), -0.4, 0.4);
-    // The body rolls out of a turn, dips its nose braking and squats pulling away, as driven ones do.
     if (dt > 0) {
+      const yawRate = turn / dt;
       const acc = (a.speed - (a.lastSpeed ?? a.speed)) / dt;
       a.lastSpeed = a.speed;
-      v.roll += (clamp((a.speed * turn / dt) * 0.011, -0.07, 0.07) - v.roll) * clamp(dt * 6, 0, 1);
-      v.pitch += (clamp(-acc * 0.011, -0.06, 0.06) - v.pitch) * clamp(dt * 6, 0, 1);
+      const response = -Math.expm1(-dt * 8);
+      v.latAcc += (-a.speed * yawRate - v.latAcc) * response;
+      v.longAcc += (acc - v.longAcc) * response;
+      const steer = Math.atan2(v.spec.wheelbase * yawRate, Math.max(a.speed, 1));
+      v.steer += (clamp(steer, -v.spec.steerLock, v.spec.steerLock) - v.steer) * response;
+      v.braking = acc < -0.65 || a.speed < 0.15;
+      const spin = a.speed * dt / v.spec.wheelR;
+      v.wheelSpin += spin;
+      v.rearWheelSpin += spin;
+      v.roll += (clamp(-v.latAcc * 0.011, -0.07, 0.07) - v.roll) * response;
+      v.pitch += (clamp(-v.longAcc * 0.011, -0.06, 0.06) - v.pitch) * response;
+      if (v.spec.two) v.lean += (clamp(Math.atan2(-v.latAcc, 9.81), -0.6, 0.6) - v.lean) * response;
     }
   }
 
@@ -351,9 +365,12 @@ export class Traffic {
     const inHeading = p.heading;
     let best = null, bestScore = -Infinity, hairpin = null, hairpinTurn = Infinity;
     const r = rng(hash2(v.id, Math.floor(this.game.time * 3)));
+    // A road the police have blocked is turned away from while another way is open.
+    const nb = this.game.nakabandi, shut = nb?.blocks.length ? o => nb.blocksRoad(o) : null;
     for (const road of roads) {
       if (road === a.road && roads.length > 1) continue;
       if (net.bridge[road] && net.width[road] < 5) continue;
+      if (shut?.(road) && roads.some(o => o !== road && o !== a.road && !shut(o))) continue;
       const dir = net.ra[road] === j ? 1 : -1;
       if (!net.canTravel(road, dir)) continue; // no entry: one-way the other way
       if (MAJOR_ONLY.has(v.type) && net.type[road] > 3 && roads.length > 1) continue;

@@ -32,10 +32,10 @@ export const ATMOSPHERE_GLSL = /* glsl */`
 // Each key also carries the camera "look" at that hour: exposure, saturation,
 // contrast, split-tone tints for shadows and light, and bloom strength.
 const KEYS = [
-  { el: -18, zen: C(0.015, 0.025, 0.06), hor: C(0.08, 0.07, 0.1), sun: C(0.45, 0.55, 0.9), sunI: 0.16, sky: C(0.16, 0.2, 0.34), gnd: C(0.1, 0.08, 0.07), ambI: 0.75, fog: C(0.09, 0.085, 0.11),
-    exp: 1.05, sat: 0.95, con: 1.06, sh: C(0.86, 0.93, 1.12), hi: C(1.12, 0.98, 0.84), bloom: 0.16 },
-  { el: -6, zen: C(0.06, 0.08, 0.2), hor: C(0.42, 0.3, 0.36), sun: C(0.6, 0.5, 0.7), sunI: 0.2, sky: C(0.28, 0.3, 0.46), gnd: C(0.2, 0.15, 0.13), ambI: 0.8, fog: C(0.36, 0.28, 0.32),
-    exp: 1.05, sat: 1.05, con: 1.05, sh: C(0.9, 0.94, 1.08), hi: C(1.1, 0.97, 0.86), bloom: 0.13 },
+  { el: -18, zen: C(0.015, 0.025, 0.06), hor: C(0.08, 0.07, 0.1), sun: C(0.63, 0.72, 0.94), sunI: 0.45, sky: C(0.38, 0.46, 0.64), gnd: C(0.31, 0.28, 0.30), ambI: 1.12, fog: C(0.09, 0.085, 0.11),
+    exp: 1.18, sat: 0.96, con: 0.96, sh: C(0.97, 0.99, 1.04), hi: C(1.12, 0.98, 0.84), bloom: 0.16 },
+  { el: -6, zen: C(0.06, 0.08, 0.2), hor: C(0.42, 0.3, 0.36), sun: C(0.6, 0.5, 0.7), sunI: 0.35, sky: C(0.47, 0.47, 0.62), gnd: C(0.35, 0.28, 0.27), ambI: 1.1, fog: C(0.36, 0.28, 0.32),
+    exp: 1.09, sat: 1.04, con: 1.00, sh: C(0.9, 0.94, 1.08), hi: C(1.1, 0.97, 0.86), bloom: 0.13 },
   { el: 2, zen: C(0.2, 0.3, 0.56), hor: C(0.98, 0.6, 0.36), sun: C(1.0, 0.5, 0.24), sunI: 2.4, sky: C(0.55, 0.52, 0.62), gnd: C(0.4, 0.28, 0.2), ambI: 0.9, fog: C(0.86, 0.6, 0.45),
     exp: 0.88, sat: 1.15, con: 1.07, sh: C(0.92, 0.96, 1.06), hi: C(1.09, 0.98, 0.87), bloom: 0.1 },
   { el: 14, zen: C(0.26, 0.45, 0.78), hor: C(0.98, 0.8, 0.6), sun: C(1.0, 0.72, 0.45), sunI: 3.6, sky: C(0.62, 0.7, 0.86), gnd: C(0.52, 0.42, 0.32), ambI: 1.0, fog: C(0.9, 0.8, 0.68),
@@ -50,9 +50,9 @@ const KEYS = [
 const DUST = new THREE.Color(0.8, 0.71, 0.58), BOUNCE = 0.16;
 // fogNear/fogFar drive the fallback linear fog; fogDensity the haze in post-processing.
 const WEATHER = {
-  clear: { fogNear: 0.32, fogFar: 1.0, grey: 0, clouds: 0.32, light: 1, fogDensity: 0.0013 },
-  haze: { fogNear: 0.12, fogFar: 0.72, grey: 0.25, clouds: 0.15, light: 0.92, fogDensity: 0.0046 },
-  rain: { fogNear: 0.05, fogFar: 0.5, grey: 0.8, clouds: 0.95, light: 0.5, fogDensity: 0.0085 },
+  clear: { fogNear: 0.32, fogFar: 1.0, grey: 0, rain: 0, clouds: 0.32, light: 1, fogDensity: 0.0013 },
+  haze: { fogNear: 0.12, fogFar: 0.72, grey: 0.25, rain: 0, clouds: 0.15, light: 0.92, fogDensity: 0.0046 },
+  rain: { fogNear: 0.05, fogFar: 0.5, grey: 0.8, rain: 1, clouds: 0.95, light: 0.24, fogDensity: 0.0085 },
 };
 
 export class Sky {
@@ -69,7 +69,7 @@ export class Sky {
     this.night = 0;
     this.wet = 0; // streets soak in a few seconds of rain and take a minute to dry
     this.hemiDay = 0.12;
-    this.hemiNight = 0.32;
+    this.hemiNight = 1.05; // diffuse sky and street bounce reach the unlit sides of roads and actors
     this.envIntensity = 1;
 
     this.sun = new THREE.DirectionalLight(0xffffff, 3);
@@ -77,8 +77,10 @@ export class Sky {
     this.sun.shadow.mapSize.set(2048, 2048);
     const sc = this.sun.shadow.camera;
     sc.left = -95; sc.right = 95; sc.top = 95; sc.bottom = -95; sc.near = 1; sc.far = 400;
-    this.sun.shadow.bias = -0.0006;
-    this.sun.shadow.normalBias = 0.0;
+    // A depth offset of 0.0006 on this 400 m frustum lifted soles and tyres
+    // a quarter metre off their shadows. Offset along the surface normal instead.
+    this.sun.shadow.bias = -0.00012;
+    this.sun.shadow.normalBias = 0.018;
     this.sun.target = new THREE.Object3D();
     scene.add(this.sun, this.sun.target);
     // The shadow map's footprint as the sun sees it (see inShadowBox); everything casts until placed.
@@ -154,7 +156,7 @@ export class Sky {
           if (uNight > 0.01 && d.y > 0.02) {
             vec2 sp = d.xz / (d.y + 0.3) * 160.0;
             float s = h21(floor(sp));
-            float star = step(0.9965, s) * smoothstep(0.5, 0.0, length(fract(sp) - 0.5));
+            float star = step(0.9965, s) * (1.0 - smoothstep(0.0, 0.5, length(fract(sp) - 0.5)));
             col += vec3(star) * uNight * (0.6 + 0.4 * sin(uTime * 3.0 + s * 50.0)) * (1.0 - uGrey) * 1.5;
           }
           // Cumulus on a plane above the city, lit from the sun's side, darker underneath.
@@ -207,6 +209,9 @@ export class Sky {
     this.scene.environment = rt.texture;
   }
 
+  /** After the GPU came back (core/lifecycle.js): capture the sky light again at the next frame. */
+  refreshEnv() { if (this.env) { this.env.t = Infinity; this.env.hours = undefined; } }
+
   /** Re-capture the sky light every couple of seconds (it changes slowly), or at once after a jump. */
   _updateEnv(dt) {
     const e = this.env;
@@ -235,7 +240,7 @@ export class Sky {
 
   get elevationDeg() { return Math.asin(clamp(this.sunDir.y, -1, 1)) * 180 / Math.PI; }
 
-  update(dt, focus) {
+  update(dt, focus, snapWeather = dt === 0) {
     if (!this.frozen) {
       // Nights pass twice as fast: the city is at its best in daylight and dusk.
       const nightish = this.hours < 5.5 || this.hours > 20;
@@ -244,9 +249,9 @@ export class Sky {
     // Ease weather.
     const tw = this.targetW || WEATHER[this.weather];
     const k = 1 - Math.exp(-dt * 0.5);
-    for (const key of ['fogNear', 'fogFar', 'grey', 'clouds', 'light', 'fogDensity']) this.w[key] = lerp(this.w[key], tw[key], dt ? k : 1);
+    for (const key of ['fogNear', 'fogFar', 'grey', 'rain', 'clouds', 'light', 'fogDensity']) this.w[key] = lerp(this.w[key], tw[key], snapWeather ? 1 : k);
     const wetTarget = this.weather === 'rain' ? 1 : 0;
-    this.wet = dt ? clamp(this.wet + (wetTarget > this.wet ? dt / 6 : -dt / 70), 0, 1) : wetTarget;
+    this.wet = snapWeather ? wetTarget : clamp(this.wet + (wetTarget ? dt / 6 : -dt / 70), 0, 1);
 
     // Sun path: rises east (+x), sets west (-x), arcs a little south (+z).
     const theta = ((this.hours - 6) / 12) * Math.PI;
@@ -298,6 +303,7 @@ export class Sky {
     else if (elDeg > dusk.el) { lightI = dusk.sunI * smoothstep(-0.02, Math.sin(dusk.el * Math.PI / 180), this.sunDir.y); lightCol = dusk.sun; }
     this.sun.color.copy(lightCol);
     this.sun.intensity = lightI * this.w.light;
+    this.sun.shadow.intensity = 1 - 0.55 * this.w.rain;
     this.bounce.color.copy(lightCol).multiply(DUST);
     this.bounce.intensity = this.bounceOn ? lightI * this.w.light * BOUNCE : 0;
     this.hemi.color.copy(K.sky);

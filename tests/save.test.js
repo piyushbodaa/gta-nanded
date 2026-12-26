@@ -39,11 +39,11 @@ test('free-roam stamps, records and stats survive at starting cash without story
   assert.equal(again.data.stats.distance, 1200);
 });
 
-// Exercise the real cover button handler, with only its DOM and clock stood in:
+// Exercise the real cover button handler and start code, with only the DOM, clock and world stood in:
 // this keeps the destructive reset's confirmation and settings retention in the test.
 function newStoryButton(save) {
   const source = readFileSync(new URL('../src/main.js', import.meta.url), 'utf8');
-  const from = source.indexOf("  const newBtn = $('menu-new')");
+  const from = source.indexOf('  let starting = false;');
   const to = source.indexOf("  $('menu-free').addEventListener", from);
   assert.ok(from > 0 && to > from, 'the cover has a New Story handler');
   let click, now = 1000;
@@ -51,8 +51,9 @@ function newStoryButton(save) {
   const small = { textContent: 'Godavari Gold' }, big = { textContent: 'NEW STORY' };
   const button = { querySelector: s => s === 'small' ? small : big, addEventListener: (_type, f) => { click = f; } };
   runInNewContext(source.slice(from, to), {
-    $: () => button, game: { save }, has: save.hasProgress, starting: false,
-    begin: mode => modes.push(mode), performance: { now: () => now },
+    $: id => (id === 'menu-new' ? button : { addEventListener() {} }), game: { save, started: false }, has: save.hasProgress,
+    onMenu: true, canResume: false, st: { sound: false }, fullscreen() {}, intro: { play: f => f() },
+    startGame: (_game, mode) => { modes.push(mode); save.dirty(); save.flush(); }, performance: { now: () => now },
     matchMedia: () => ({ matches: true }), setTimeout: () => 1, clearTimeout() {},
   });
   return { click: () => click(), advance: t => { now += t; }, modes, big };

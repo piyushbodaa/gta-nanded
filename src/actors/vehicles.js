@@ -14,7 +14,9 @@ import { sendFirst } from '../core/buffers.js';
 const CAPACITY = { hatch: 40, sedan: 30, suv: 20, police: 20, auto: 48, bike: 50, scooter: 40, bus: 16, truck: 10, tractor: 6, tempo: 12, ambulance: 4 };
 const _m = new THREE.Matrix4(), _w = new THREE.Matrix4(), _t = new THREE.Matrix4(), _q = new THREE.Quaternion(), _e = new THREE.Euler();
 const _p = new THREE.Vector3(), _s = new THREE.Vector3(), _c = new THREE.Color();
+const _axles = new THREE.Matrix4();
 const WRECK = 0x2a2624;
+const BEAM_CAPACITY = Object.values(CAPACITY).reduce((n, cap) => n + 2 * cap, 0);
 
 let nextId = 1;
 // In the river: how hard the water holds a body back (per second, once most of it is under); how
@@ -36,12 +38,15 @@ export class Vehicles {
     // material for trim, tyres and canopies.
     const lambert = new THREE.MeshPhysicalMaterial({ roughness: 0.4, metalness: 0.12, clearcoat: 1, clearcoatRoughness: 0.06 });
     const vcol = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.55, metalness: 0 });
-    const glass = new THREE.MeshStandardMaterial({ color: 0x0e1418, roughness: 0.04, metalness: 0.3 });
+    const glass = new THREE.MeshStandardMaterial({ color: 0x253c47, roughness: 0.13, metalness: 0.24 });
+    const glazing = glass.clone();
+    glazing.transparent = true; glazing.opacity = 0.64; glazing.depthWrite = false;
     const lit = new THREE.MeshBasicMaterial({ vertexColors: true, fog: true });
     lit.onBeforeCompile = lampShader;
     for (const type of TYPE_KEYS) {
       const model = vehicleModel(type);
       const cap = CAPACITY[type] || 10;
+      const openCabin = ['hatch', 'sedan', 'suv', 'police', 'auto'].includes(type);
       const mk = (geo, mat) => {
         const m = new THREE.InstancedMesh(geo, mat, cap);
         m.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
@@ -50,8 +55,9 @@ export class Vehicles {
         scene.add(m);
         return m;
       };
-      const M = (this.meshes[type] = { paint: mk(model.geos.paint, lambert), glass: mk(model.geos.glass, glass), fixed: mk(model.geos.fixed, vcol), lights: mk(model.geos.lights, lit), n: 0, nShadow: 0, model, cap });
+      const M = (this.meshes[type] = { paint: mk(model.geos.paint, lambert), glass: mk(model.geos.glass, openCabin ? glazing : glass), fixed: mk(model.geos.fixed, vcol), lights: mk(model.geos.lights, lit), n: 0, nShadow: 0, model, cap });
       M.lights.castShadow = false;
+      M.glass.castShadow = !openCabin;
       for (const k of ['paint', 'glass', 'fixed']) {
         M[k].onBeforeShadow = () => { M[k].count = M.nShadow; };
         M[k].onAfterShadow = () => { M[k].count = M.n; };
@@ -71,10 +77,32 @@ export class Vehicles {
     this.blobs.count = 0; this.blobs.frustumCulled = false; this.blobs.renderOrder = 1;
     this.blobs.material.polygonOffset = true; this.blobs.material.polygonOffsetFactor = -1; this.blobs.material.polygonOffsetUnits = -2;
     scene.add(this.blobs);
-    this.beams = new THREE.InstancedMesh(plane, new THREE.MeshBasicMaterial({ map: tex, color: 0xfff1c8, transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending }), 300);
+    const beamPlane = plane.clone().translate(0, 0, 0.5);
+    this.beamLimit = new THREE.InstancedBufferAttribute(new Float32Array(BEAM_CAPACITY), 1).setUsage(THREE.DynamicDrawUsage);
+    beamPlane.setAttribute('beamLimit', this.beamLimit);
+    const beamMaterial = new THREE.MeshBasicMaterial({ map: headlightTexture(), color: 0xffedcb, transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending });
+    beamMaterial.onBeforeCompile = s => {
+      s.vertexShader = s.vertexShader.replace('#include <common>', 'attribute float beamLimit;\n#include <common>')
+        .replace('#include <begin_vertex>', '#include <begin_vertex>\ntransformed.z *= beamLimit; vMapUv.y = mix(1.0, vMapUv.y, beamLimit);');
+    };
+    this.beams = new THREE.InstancedMesh(beamPlane, beamMaterial, BEAM_CAPACITY);
+    this.beams.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
     this.beams.count = 0; this.beams.frustumCulled = false; this.beams.renderOrder = 2;
     this.beams.material.polygonOffset = true; this.beams.material.polygonOffsetFactor = -2; this.beams.material.polygonOffsetUnits = -4;
     scene.add(this.beams);
+    this.lampGlows = new THREE.InstancedMesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial({
+      map: tex, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+    }), BEAM_CAPACITY);
+    this.lampGlows.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    this.lampGlows.setColorAt(0, _c.setHex(0xffffff));
+    this.lampGlows.instanceColor.setUsage(THREE.DynamicDrawUsage);
+    this.lampGlows.count = 0; this.lampGlows.frustumCulled = false; this.lampGlows.renderOrder = 3;
+    scene.add(this.lampGlows);
+    // A single unshadowed light lets the player's lamps pick out pedestrians, other cars and walls.
+    this.drivingLight = new THREE.SpotLight(0xffedce, 0, 28, 0.40, 0.72, 2);
+    this.drivingLight.position.set(0, -100, 0);
+    this.drivingLight.target.position.set(0, -101, 0);
+    scene.add(this.drivingLight, this.drivingLight.target);
     this.night = 0;
     this.time = 0;
     this._contact = {};
@@ -134,6 +162,27 @@ export class Vehicles {
     out.x = v.x + s.x * c + s.z * sn; out.z = v.z - s.x * sn + s.z * c;
     return out;
   }
+  /** Centre of wheel i (an index into v.model.wheels) in world space, out = {x, y, z}; a flat one sits lower. */
+  wheelWorld(v, i, out = {}) {
+    const w = v.model.wheels[i];
+    if (!w) return null;
+    setAxleMatrix(v);
+    _p.set(w[0], v.flat & (1 << i) ? w[2] * 0.78 : w[2], w[1]).applyMatrix4(_axles);
+    out.x = _p.x; out.y = _p.y; out.z = _p.z;
+    return out;
+  }
+  /** The wheel whose tyre (x, y, z) is within r of, the nearest of them, or -1. */
+  wheelNear(v, x, y, z, r) {
+    const W = v.model.wheels, p = this._wn || (this._wn = {});
+    let best = -1, bestD = Infinity;
+    for (let i = 0; i < W.length; i++) {
+      this.wheelWorld(v, i, p);
+      const d = Math.hypot(p.x - x, p.y - y, p.z - z) - W[i][2];
+      if (d < r && d < bestD) { bestD = d; best = i; }
+    }
+    return best;
+  }
+
   /**
    * Door position where people get in and out: the driver's side (right-hand drive), and the left of
    * a two-wheeler, the side its stand and the rider's foot are on (local +x is the vehicle's left).
@@ -257,7 +306,8 @@ export class Vehicles {
       b.x = x - b.vx * back; b.z = z - b.vz * back;
       // Traffic and parked vehicles meet a crash with their real mass: as walls, a scooter would throw
       // a hatch back the way it came. A brush leaves them to their drivers.
-      const wakes = b.kinematic && b.role !== 'parked-static' && closingSpeed(a, b) > 1.5;
+      // A nakabandi's jeep is a wall to a car nosing into it; rammed hard (over 6 m/s) it is shoved aside.
+      const wakes = b.kinematic && b.role !== 'parked-static' && closingSpeed(a, b) > (b.role === 'roadblock' ? 6 : 1.5);
       if (wakes) b.kinematic = false;
       const imp = collidePair(a, b);
       if (imp > 1.5) {
@@ -316,7 +366,7 @@ export class Vehicles {
   }
 
   _impact(v, speed, other) {
-    const dmg = Math.max(0, speed - 3) * (v.spec.mass > 5000 ? 2 : 9) * (other && other.mass > v.mass * 3 ? 1.6 : 1);
+    const dmg = Math.max(0, speed - 3) * (v.spec.mass > 5000 ? 2 : 9) * (other && other.mass > v.mass * 3 ? 1.6 : 1) * (v.dmgK ?? 1);
     v.health = Math.max(0, v.health - dmg);
     v.lastHit = this.time;
     v.lastImpact = Math.max(v.lastImpact || 0, speed);
@@ -336,7 +386,14 @@ export class Vehicles {
     for (const t of TYPE_KEYS) this.meshes[t].n = 0;
     let wn = 0, bn = 0, hn = 0;
     const night = this.night;
+    // Keep the light count stable so entering a car never recompiles the city's shaders.
+    // When off, aim below the world so every street fragment is outside its cone.
+    this.drivingLight.intensity = 0;
+    this.drivingLight.position.set(0, -100, 0);
+    this.drivingLight.target.position.set(0, -101, 0);
+    this.lampGlows.count = 0;
     const maxD2 = this.drawDistance * this.drawDistance;
+    this.extras?.begin(); // owned cars' underglow and stickers (garage)
     // Vehicles inside the sun's shadow map first: the shadow pass draws only those.
     for (let pass = 0; pass < 2; pass++) {
       if (pass === 1) { for (const t of TYPE_KEYS) this.meshes[t].nShadow = this.meshes[t].n; this.wheelsShadow = wn; }
@@ -352,16 +409,23 @@ export class Vehicles {
           const was = v.standLean ?? stand; // one parked as we came near is already on its stand
           v.standLean = was + (stand - was) * Math.min(1, dt * 4);
         }
+        const groundY = v.kinematic ? (v.deckY ?? v.y) : v.y - (v.hop || 0);
+        // The city is flat apart from ramps and riverbanks. Sample those at the front and rear axles.
+        v.roadPitch = 0;
+        if (near && Math.abs(groundY) > 0.025) {
+          const half = v.spec.wheelbase * 0.5, sx = Math.sin(v.heading) * half, sz = Math.cos(v.heading) * half;
+          const f = this.city.net.surfaceAt(v.x + sx, v.z + sz, groundY);
+          const r = this.city.net.surfaceAt(v.x - sx, v.z - sz, groundY);
+          v.roadPitch = clamp(Math.atan2(f - r, 2 * half), -0.35, 0.35);
+        }
         const lean = v.spec.two ? -(v.lean + v.standLean) : v.roll;
-        _e.set(v.pitch - (v.bumpPitch || 0), v.heading, lean, 'YXZ');
+        _e.set(v.pitch - v.roadPitch - (v.bumpPitch || 0), v.heading, lean, 'YXZ');
         _q.setFromEuler(_e);
-        const bob = v.kinematic ? 0 : Math.sin(this.time * 18 + v.id) * 0.006 * Math.min(1, speedOf(v) / 8);
-        // Sunk, it lies on the riverbed (where v.y already is), not below it.
-        _p.set(v.x, v.y + bob, v.z);
+        _p.set(v.x, v.y, v.z);
         _s.set(1, 1, 1);
         _m.compose(_p, _q, _s);
         // Seat people even when the body is far (they're culled by their own distance check).
-        this._seat(v, _m);
+        this._seat(v, _m, _e);
         if (!near || !v.visible || M.n >= M.cap) continue;
         const i = M.n++;
         M.paint.setMatrixAt(i, _m); M.glass.setMatrixAt(i, _m); M.fixed.setMatrixAt(i, _m); M.lights.setMatrixAt(i, _m);
@@ -371,36 +435,42 @@ export class Vehicles {
         // night, only with someone at the wheel (off, they darken with the night like the paint);
         // tail lamps brighter braking; the light bar flashing red (1) and blue (2) with the siren.
         const lit = Boolean(v.driver) && !v.wrecked;
-        const lamp = v.wrecked ? 0.15 : lit ? 0.55 + night * 0.9 : 0.55 - night * 0.4;
+        // An owned car's lock chirp and alarm blink its lamps (garage: v.flashT).
+        const blink = v.flashT > this.time && Math.floor(this.time * 8) % 2;
+        const lamp = (v.wrecked ? 0.15 : lit ? 0.55 + night * 0.9 : 0.55 - night * 0.4) + (blink ? 0.8 : 0);
         const flash = v.sirenOn && !v.wrecked ? 1 + (Math.floor(this.time * 7 + v.id) % 2) : 0;
-        M.lights.setColorAt(i, _c.setRGB(lamp, lamp + (lit && v.braking ? 0.5 : 0), flash));
-        // Wheels.
+        M.lights.setColorAt(i, _c.setRGB(lamp, lamp * 0.65 + (lit && v.braking ? 1.8 : 0), flash));
+        // The tyres follow the road while the suspended cabin rolls and pitches above them.
+        setAxleMatrix(v);
         const model = v.model;
-        for (const [wx, wz, r, front, width] of model.wheels) {
+        const steerTan = Math.tan(v.steer);
+        for (let k = 0; k < model.wheels.length; k++) {
+          const [wx, wz, r, front, width] = model.wheels[k];
           if (wn >= this.wheels.instanceMatrix.count) break;
-          _e.set(v.wheelSpin || 0, front ? v.steer : 0, 0, 'YXZ');
+          // The inside front wheel traces a tighter arc; each wheel turns by distance / its own radius.
+          const steer = front ? Math.atan2(v.spec.wheelbase * steerTan, v.spec.wheelbase - wx * steerTan) : 0;
+          const spin = (front ? v.wheelSpin : v.rearWheelSpin) * v.spec.wheelR / r;
+          _e.set(spin, steer, 0, 'YXZ');
           _q.setFromEuler(_e);
-          _p.set(wx, r, wz);
-          _s.set(width, r, r);
+          // A burst tyre is squashed flat, the rim nearly on the road.
+          const fr = v.flat & (1 << k) ? r * 0.78 : r;
+          _p.set(wx, fr, wz);
+          _s.set(width, fr, fr);
           _t.compose(_p, _q, _s);
-          _w.multiplyMatrices(_m, _t);
+          _w.multiplyMatrices(_axles, _t);
           this.wheels.setMatrixAt(wn++, _w);
         }
+        if (v.mods && (v.mods.neon || v.mods.sticker != null)) this.extras?.add(v, _m);
         // Contact shadow.
         if (bn < this.blobs.instanceMatrix.count) {
-          _e.set(0, v.heading, 0); _q.setFromEuler(_e);
-          _p.set(v.x, v.y + 0.09, v.z); _s.set(v.spec.W * 1.5, 1, v.spec.L * 1.25); // above the road surface (6-7 cm)
+          _e.set(-v.roadPitch, v.heading, 0, 'YXZ'); _q.setFromEuler(_e);
+          _p.set(v.x, groundY + 0.09, v.z); _s.set(v.spec.W * 1.5, 1, v.spec.L * 1.25); // above the road surface (6-7 cm)
           _t.compose(_p, _q, _s);
           this.blobs.setMatrixAt(bn++, _t);
         }
-        // Headlight pool ahead at night, from vehicles with their lamps on.
-        if (night > 0.05 && lit && hn < this.beams.instanceMatrix.count) {
-          const ahead = v.hd + 5;
-          _e.set(0, v.heading, 0); _q.setFromEuler(_e);
-          _p.set(v.x + Math.sin(v.heading) * ahead, v.y + 0.09, v.z + Math.cos(v.heading) * ahead);
-          _s.set(v.spec.two ? 4 : 7, 1, 11);
-          _t.compose(_p, _q, _s);
-          this.beams.setMatrixAt(hn++, _t);
+        if (night > 0.05 && lit) {
+          hn = this._headlights(v, groundY, dx * dx + dz * dz, hn);
+          this._lensGlow(v, -dx, -dz);
         }
       }
     }
@@ -417,21 +487,87 @@ export class Vehicles {
     this.wheels.count = this.wheelsN = wn; sendFirst(this.wheels.instanceMatrix, wn);
     this.blobs.count = bn; sendFirst(this.blobs.instanceMatrix, bn);
     this.beams.count = hn; sendFirst(this.beams.instanceMatrix, hn);
+    sendFirst(this.beamLimit, hn);
+    sendFirst(this.lampGlows.instanceMatrix, this.lampGlows.count);
+    sendFirst(this.lampGlows.instanceColor, this.lampGlows.count);
+    this.lampGlows.visible = this.lampGlows.count > 0;
+    this.lampGlows.material.opacity = night * 0.54;
     // Nothing to draw: skip the draw call (WebGL warns about every empty instanced draw).
     this.wheels.visible = wn > 0; this.blobs.visible = bn > 0; this.beams.visible = hn > 0;
-    this.beams.material.opacity = clamp(night * 0.55, 0, 0.55);
-    this.beams.visible = hn > 0 && night > 0.05;
+    this.beams.material.opacity = clamp((night - 0.05) * 0.37, 0, 0.35);
+    this.extras?.end(night);
   }
 
-  _seat(v, M) {
+  _lensGlow(v, dx, dz) {
+    const distance = Math.hypot(dx, dz);
+    const facing = (dx * Math.sin(v.heading) + dz * Math.cos(v.heading)) / Math.max(0.01, distance);
+    if (Math.abs(facing) < 0.25) return;
+    const front = facing > 0, direction = front ? 1 : -1;
+    const lenses = front ? v.model.headlamps : v.model.taillamps;
+    const strength = (Math.abs(facing) - 0.25) / 0.75;
+    const size = (front ? 0.72 : v.braking ? 0.60 : 0.36) + Math.min(distance * 0.004, 0.4);
+    _c.setHex(front ? 0xffebc7 : 0xff2518).multiplyScalar(strength * (front || v.braking ? 1 : 0.5));
+    _q.setFromEuler(_e.set(0, Math.atan2(dx, dz), 0));
+    _s.set(size, size * 0.83, 1);
+    for (const [x, y, z] of lenses) {
+      _p.set(x, y, z + direction * 0.045).applyMatrix4(_m);
+      const index = this.lampGlows.count++;
+      this.lampGlows.setMatrixAt(index, _t.compose(_p, _q, _s));
+      this.lampGlows.setColorAt(index, _c);
+    }
+  }
+
+  _headlights(v, groundY, dist2, index) {
+    const lamps = v.model.headlamps, single = lamps.length === 1, player = v.role === 'player';
+    const reach = single ? 17 : 23, yaw = v.heading + (v.spec.two ? v.steer : 0);
+    const grade = Math.tan(v.roadPitch), slope = grade * Math.cos(yaw - v.heading);
+    const nearby = dist2 < 75 * 75, sample = nearby && (player || v.nextBeamCast == null || this.time >= v.nextBeamCast);
+    if (sample) {
+      v.beamLimits ??= new Float32Array(lamps.length);
+      v.nextBeamCast = this.time + 0.1;
+    }
+    let hit = 1;
+    for (let k = 0; k < lamps.length; k++) {
+      const [lx, ly, lz] = lamps[k], aim = yaw + Math.sign(lx) * 0.035;
+      _p.set(lx, ly, lz).applyMatrix4(_m);
+      const roadY = groundY + lz * grade + 0.095;
+      if (sample) {
+        const endX = _p.x + reach * Math.sin(aim), endZ = _p.z + reach * Math.cos(aim);
+        v.beamLimits[k] = this.colliders.raycast(_p.x, _p.y, _p.z, endX, roadY + reach * slope, endZ, 0);
+      }
+      const limit = nearby ? v.beamLimits[k] : 1;
+      hit = Math.min(hit, limit);
+      if (limit < 0.01) continue;
+      _p.y = roadY;
+      _e.set(-Math.atan(slope), aim, 0, 'YXZ');
+      _t.compose(_p, _q.setFromEuler(_e), _s.set(single ? 6.8 : 7.8, 1, reach));
+      this.beamLimit.setX(index, limit);
+      this.beams.setMatrixAt(index++, _t);
+    }
+    if (player) {
+      const light = this.drivingLight, [, ly, lz] = lamps[0];
+      light.position.set(0, ly, lz + 0.05).applyMatrix4(_m);
+      light.target.position.copy(light.position);
+      light.target.position.x += Math.sin(yaw) * reach;
+      light.target.position.z += Math.cos(yaw) * reach;
+      light.target.position.y += reach * (slope - 0.12);
+      light.distance = Math.min(reach + 4, reach * hit + 3.5);
+      light.intensity = (single ? 80 : 135) * (this.night - 0.05) / 0.95;
+    }
+    return index;
+  }
+
+  _seat(v, M, rotation) {
     const speed = speedOf(v);
     const place = (h, sx, sy, sz) => {
       if (!h) return;
-      _p.set(sx, 0, sz).applyMatrix4(M);
-      h.x = _p.x; h.y = _p.y; h.z = _p.z;
+      // Bank the saddle with the frame. The ride pose adds its height back along world Y.
+      const saddleHeight = v.spec.two ? sy : 0;
+      _p.set(sx, saddleHeight, sz).applyMatrix4(M);
+      h.x = _p.x; h.y = _p.y - saddleHeight; h.z = _p.z;
       h.yaw = v.heading; h.speed = 0;
-      h.roll = v.spec.two ? -(v.lean + (v.standLean || 0)) : 0;
-      h.pitch = 0; h.air = false;
+      h.roll = v.spec.two ? rotation.z : 0;
+      h.pitch = v.spec.two ? rotation.x : 0; h.air = false;
       // What anim.js needs to put hands on the bars and sway with the ride.
       h.vType = v.type; h.vDriver = h === v.driver; h.vSteer = v.steer; h.vSpeed = speed; h.vLat = v.latAcc; h.vLong = v.longAcc;
     };
@@ -443,6 +579,37 @@ export class Vehicles {
 
 const IDLE = { throttle: 0, brake: 0, steer: 0, handbrake: false };
 const PARKED = { throttle: 0, brake: 0, steer: 0, handbrake: true };
+
+/** Ground illuminance of a dipped beam. It widens away from the lens, reaches its
+ * brightest patch a few metres down the road and falls off toward the cutoff. */
+function headlightTexture() {
+  const width = 64, height = 128, pixels = new Uint8Array(width * height * 4);
+  for (let y = 0; y < height; y++) {
+    const along = 1 - y / (height - 1);
+    const throwWidth = 0.09 + along * 0.88;
+    const fade = (1 - Math.exp(-along * 27)) * Math.exp(-along * 2.7)
+      * (1 - THREE.MathUtils.smoothstep(along, 0.73, 1));
+    for (let x = 0; x < width; x++) {
+      const across = Math.abs(2 * x / (width - 1) - 1) / throwWidth;
+      const profile = Math.exp(-3.1 * across * across) + 0.24 * Math.exp(-across * across);
+      const i = (y * width + x) * 4;
+      pixels[i] = pixels[i + 1] = pixels[i + 2] = 255;
+      pixels[i + 3] = Math.round(Math.min(1, fade * profile) * 255);
+    }
+  }
+  const texture = new THREE.DataTexture(pixels, width, height);
+  texture.magFilter = THREE.LinearFilter;
+  texture.minFilter = THREE.LinearMipmapLinearFilter;
+  texture.generateMipmaps = true;
+  texture.needsUpdate = true;
+  return texture;
+}
+
+function setAxleMatrix(v) {
+  const lean = v.spec.two ? -(v.lean + (v.standLean || 0)) : 0;
+  _e.set(-(v.roadPitch || 0) - (v.bumpPitch || 0), v.heading, lean, 'YXZ');
+  _axles.compose(_p.set(v.x, v.y, v.z), _q.setFromEuler(_e), _s.set(1, 1, 1));
+}
 
 /**
  * A parked vehicle is left in gear with its handbrake on: every wheel drags, so a crash shoves it a few
@@ -486,26 +653,35 @@ function local(v, lx, lz, out) {
  * a five-spoke silver rim on both faces. Instances scale it per vehicle.
  */
 function wheelGeometry() {
-  const pos = [], col = [];
-  const push = (g, c) => { const p = (g.index ? g.toNonIndexed() : g).attributes.position.array; pos.push(...p); for (let i = 0; i < p.length / 3; i++) col.push(c[0], c[1], c[2]); };
-  const tyre = new THREE.LatheGeometry([[0.6, -0.5], [0.9, -0.5], [1, -0.3], [1, 0.3], [0.9, 0.5], [0.6, 0.5]].map(([r, y]) => new THREE.Vector2(r, y)), 14);
-  tyre.rotateZ(Math.PI / 2);
-  push(tyre, [0.05, 0.05, 0.055]);
+  const pos = [], norm = [], col = [], indices = [];
+  function push(g, hex) {
+    const offset = pos.length / 3, p = g.attributes.position, c = _c.setHex(hex);
+    pos.push(...p.array); norm.push(...g.attributes.normal.array);
+    for (let i = 0; i < p.count; i++) col.push(c.r, c.g, c.b);
+    for (const i of g.index.array) indices.push(offset + i);
+  }
+  const ring = (profile, segments = 20) => new THREE.LatheGeometry(
+    profile.map(([radius, x]) => new THREE.Vector2(radius, x)), segments).rotateZ(-Math.PI / 2);
+  const tyre = ring([[0.62, -0.46], [0.77, -0.50], [0.93, -0.45], [0.99, -0.32],
+    [1, -0.23], [1, 0.23], [0.99, 0.32], [0.93, 0.45], [0.77, 0.5], [0.62, 0.46]]);
+  push(tyre, 0x343538);
   for (const side of [1, -1]) {
-    const dish = new THREE.CylinderGeometry(0.62, 0.62, 0.04, 12, 1, true).rotateZ(Math.PI / 2).translate(side * 0.42, 0, 0);
-    const face = new THREE.CircleGeometry(0.62, 12).rotateY(side * Math.PI / 2).translate(side * 0.4, 0, 0);
-    push(face, [0.16, 0.16, 0.17]);
-    push(dish, [0.2, 0.2, 0.21]);
+    const dish = new THREE.CircleGeometry(0.61, 16).rotateY(side * Math.PI / 2).translate(side * 0.27, 0, 0);
+    push(dish, 0x50555a);
+    const lip = ring([[0.56, 0.36], [0.60, 0.49], [0.66, 0.50], [0.68, 0.45]].reverse());
+    if (side < 0) lip.rotateY(Math.PI);
+    push(lip, 0xb9bfc1);
     const hub = new THREE.CylinderGeometry(0.16, 0.18, 0.08, 6).rotateZ(Math.PI / 2).translate(side * 0.46, 0, 0);
-    push(hub, [0.75, 0.76, 0.78]);
+    push(hub, 0xb5bdc0);
     for (let k = 0; k < 5; k++) {
       const spoke = new THREE.BoxGeometry(0.06, 0.46, 0.12).translate(0, 0.33, 0).rotateX((k / 5) * Math.PI * 2).translate(side * 0.45, 0, 0);
-      push(spoke, [0.7, 0.71, 0.73]);
+      push(spoke, 0x9ca3a6);
     }
   }
   const g = new THREE.BufferGeometry();
   g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('normal', new THREE.Float32BufferAttribute(norm, 3));
   g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
-  g.computeVertexNormals();
+  g.setIndex(indices);
   return g;
 }

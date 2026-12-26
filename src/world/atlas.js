@@ -11,11 +11,12 @@ import { rng } from '../core/math.js';
 export const TILE_PX = 256;
 export const ATLAS_COLS = 8;
 export const ATLAS_ROWS = 10;
+export const PAVER_REPEAT_M = 2.4;
 // Facade rows hold 8 variants of one "bay x floor" (3.2 m x 3.2 m).
 export const ROW = { RES: 0, BALCONY: 1, OLD: 2, MODERN: 3, SHOP: 4, GROUND: 5, BLANK: 6, SURF: 7, SURF2: 8, SPECIAL: 9 };
 // Single tiles: [col, row].
 export const TILE = {
-  ROOF: [0, 7], ASPHALT: [1, 7], ASPHALT_DASH: [2, 7], ASPHALT_MAIN: [3, 7], CONCRETE_ROAD: [4, 7], PAVERS: [5, 7], KERB: [6, 7], DIRT: [7, 7],
+  ROOF: [0, 7], ASPHALT: [1, 7], DRAIN: [2, 7], ASPHALT_MAIN: [3, 7], CONCRETE_ROAD: [4, 7], PAVERS: [5, 7], KERB: [6, 7], DIRT: [7, 7],
   TIN: [0, 8], ZEBRA: [1, 8], FIELD: [2, 8], GRASS: [3, 8], COMPOUND: [4, 8], AD_CEMENT: [5, 8], AD_RADIO: [6, 8], BRICK: [7, 8],
   HOARD_A: [0, 9], HOARD_B: [1, 9], HOARD_C: [2, 9], HOARD_D: [3, 9], STATION_BOARD: [4, 9], MARBLE: [5, 9], GOLD: [6, 9], STONE: [7, 9],
 };
@@ -73,6 +74,7 @@ function painter(ctx, mode) {
     if (mode === 'mask') return kind === 'wall' || kind === 'stain' ? '#fff' : '#000';
     // emissive
     if (kind === 'glass') return '#ffd58a';
+    if (kind === 'interior') return '#685b46';
     if (kind === 'light') return color;
     if (kind === 'glow') return color;
     return '#000';
@@ -174,8 +176,8 @@ function painter(ctx, mode) {
       }
       ctx.putImageData(img, px, py);
     },
-    /** Thin jagged cracks, drawn twice a tile apart so they wrap with the tile. */
-    cracks(n, seed, alpha = 0.35, wrap = true) {
+    /** Thin jagged cracks, drawn again a tile apart so they wrap with the tile (across too, with wrapX). */
+    cracks(n, seed, alpha = 0.35, wrap = true, wrapX = false) {
       if (mode !== 'color') return;
       const r = rng(seed);
       ctx.strokeStyle = `rgba(20,18,16,${alpha})`;
@@ -184,9 +186,9 @@ function painter(ctx, mode) {
         const pts = [[r() * T, r() * T]];
         let a = r() * Math.PI * 2;
         for (let i = 0; i < 9; i++) { a += (r() - 0.5) * 1.2; const [px, py] = pts[pts.length - 1]; pts.push([px + Math.cos(a) * 9, py + Math.sin(a) * 9]); }
-        for (const oy of wrap ? [-T, 0, T] : [0]) {
+        for (const oy of wrap ? [-T, 0, T] : [0]) for (const ox of wrapX ? [-T, 0, T] : [0]) {
           ctx.beginPath();
-          pts.forEach(([px, py], i) => (i ? ctx.lineTo(px, py + oy) : ctx.moveTo(px, py + oy)));
+          pts.forEach(([px, py], i) => (i ? ctx.lineTo(px + ox, py + oy) : ctx.moveTo(px + ox, py + oy)));
           ctx.stroke();
         }
       }
@@ -224,8 +226,8 @@ function grill(g, x, y, w, h, color = '#1e1e1e', step = 13) {
   g.rect(x, y + h * 0.5 - 1.5, w, 3, color);
 }
 
-function window1(g, seed, { frame = FRAMES[0], curtain = null, grillOn = true, shutters = null, w = 108, h = 108, sill = 70 } = {}) {
-  const x = (T - w) / 2, y = T - sill - h;
+function window1(g, seed, { frame = FRAMES[0], curtain = null, grillOn = true, shutters = null, w = 108, h = 108, sill = 70, centerX = T / 2 } = {}) {
+  const x = centerX - w / 2, y = T - sill - h;
   // Chajja: the concrete sunshade over every Indian window, and its shadow.
   g.rect(x - 18, y - 22, w + 36, 11, '#dcd6ca', 'wall');
   g.rect(x - 18, y - 11, w + 36, 4, 'rgba(0,0,0,0.25)', 'stain');
@@ -255,28 +257,53 @@ function window1(g, seed, { frame = FRAMES[0], curtain = null, grillOn = true, s
 }
 
 function acUnit(g, x, y) {
-  g.rect(x, y, 62, 44, '#e9e9e4'); g.rect(x, y + 40, 62, 4, '#b9b9b2');
-  g.circle(x + 22, y + 21, 15, '#9a9c98'); g.circle(x + 22, y + 21, 12, '#555');
-  for (let i = 0; i < 4; i++) g.line(x + 22, y + 21, x + 22 + Math.cos(i * 1.57) * 11, y + 21 + Math.sin(i * 1.57) * 11, '#aaa', 3);
-  g.rect(x + 44, y + 8, 12, 26, '#c9c9c3');
+  g.rect(x + 3, y + 4, 62, 43, 'rgba(37,34,28,0.30)', 'stain');
+  g.grad(x, y, 62, 43, [[0, '#d3d2c5'], [0.6, '#bcbdb2'], [1, '#9d9f98']]);
+  g.rect(x + 2, y + 2, 58, 1.3, '#e7e5d8');
+  const cx = x + 22, cy = y + 21;
+  g.circle(cx, cy, 16, '#979990'); g.circle(cx, cy, 14, '#4c514c');
+  for (let i = -2; i <= 2; i++) {
+    const d = i * 5, half = Math.sqrt(14 * 14 - d * d);
+    g.line(cx + d, cy - half, cx + d, cy + half, '#858a7f', 1.3);
+    g.line(cx - half, cy + d, cx + half, cy + d, '#8b8d84', 1.1);
+  }
+  g.circle(cx, cy, 3.2, '#9da096');
+  for (let i = 0; i < 6; i++) g.rect(x + 44, y + 12 + i * 3.4, 12, 1.2, '#84877e');
+  g.rect(x + 44, y + 6, 8, 2.5, '#777c89');
+  for (const px of [x + 6, x + 49]) g.rect(px, y + 42, 5, 4, '#55594e');
 }
 
 function clothes(g, x, y, w, seed) {
   const r = rng(seed);
-  g.line(x, y, x + w, y + 4, '#333', 2);
-  const cols = ['#c0392b', '#2e86c1', '#f1c40f', '#8e44ad', '#16a085', '#e67e22', '#ecf0f1', '#d35400'];
-  for (let cx = x + 6; cx < x + w - 14; cx += 16 + r() * 10) {
-    const cw = 12 + r() * 14, ch = 22 + r() * 30;
-    g.rect(cx, y + 2, cw, ch, cols[Math.floor(r() * cols.length)]);
+  const sag = t => y + 4 * t + 24 * t * (1 - t);
+  for (let i = 0; i < 4; i++) g.line(x + w * i / 4, sag(i / 4), x + w * (i + 1) / 4, sag((i + 1) / 4), '#57564b', 1.5);
+  const colors = ['#a14d46', '#588294', '#d0a553', '#84627f', '#639882', '#b67253', '#d7d6c9'];
+  for (let cx = x + 6; cx < x + w - 25;) {
+    const cw = 14 + r() * 10, ch = 28 + r() * 22, top = sag((cx - x + cw / 2) / w);
+    const col = colors[Math.floor(r() * colors.length)], shirt = r() < 0.42;
+    const outline = shirt
+      ? [[0.26, 0], [0.4, 0.04], [0.61, 0.04], [0.74, 0], [1.14, 0.16], [0.96, 0.39], [0.8, 0.3], [0.84, 1], [0.17, 0.97], [0.19, 0.29], [0.02, 0.39], [-0.13, 0.19]]
+      : [[0.06, 0], [0.95, 0.02], [1.03, 0.97], [0.73, 1], [0.45, 0.97], [0.04, 0.99]];
+    g.poly(outline.map(([u, v]) => [cx + u * cw, top + v * ch]), col);
+    g.poly([[cx + cw * 0.28, top + 1], [cx + cw * 0.42, top + ch * 0.96], [cx + cw * 0.26, top + ch * 0.94]], 'rgba(42,33,37,0.22)');
+    g.line(cx + cw * 0.74, top + 2, cx + cw * 0.65, top + ch * 0.89, 'rgba(243,224,195,0.23)', 1.4);
+    if (!shirt) g.line(cx + 2, top + ch - 5, cx + cw, top + ch - 4, 'rgba(246,224,179,0.48)', 2);
+    for (const pin of [0.27, 0.74]) g.rect(cx + cw * pin, top - 2.5, 1.7, 5, '#97826a');
+    cx += cw + 4 + r() * 6;
   }
 }
 
 function pots(g, x, y, w, seed) {
   const r = rng(seed);
   for (let px = x + 8; px < x + w - 10; px += 22) {
-    g.poly([[px, y], [px + 16, y], [px + 13, y + 16], [px + 3, y + 16]], '#b5562f');
-    g.circle(px + 8, y - 6, 10 + r() * 4, r() < 0.5 ? '#3f7f3a' : '#5b9a45');
-    if (r() < 0.4) g.circle(px + 4, y - 10, 3, '#e8415a');
+    const cx = px + 8;
+    for (let i = 0; i < 7; i++) {
+      const dx = (r() - 0.5) * 26, dy = 5 + r() * 16;
+      g.poly([[cx, y + 1], [cx + dx * 0.45 - 2.6, y - dy * 0.6], [cx + dx, y - dy], [cx + dx * 0.6 + 2.6, y - dy * 0.45]], i % 3 ? '#4a693e' : '#778451');
+    }
+    if (r() < 0.4) g.circle(px + 5, y - 13, 2, '#be6570');
+    g.poly([[px, y], [px + 16, y], [px + 13, y + 16], [px + 3, y + 16]], '#9c6349');
+    g.rect(px - 1, y, 18, 3, '#b07759');
   }
 }
 
@@ -409,60 +436,178 @@ function paintShop(g, v, seed) {
   for (let y = top - 4; y < top + 12; y += 4) g.rect(4, y, T - 8, 1.5, '#6c7271');
   const iy = top + 12, ih = bottom - iy;
   if (v === 7) {
-    // Closed shutter with the shop's phone number painted on.
-    g.rect(6, iy, T - 12, ih, '#8a908f');
-    for (let y = iy; y < bottom; y += 7) g.rect(6, y, T - 12, 2, '#6e7473');
-    g.text('मो. 98XXX', 128, iy + ih / 2, 30, '#c0392b', { font: FONT_MIX, weight: 800 });
+    // Galvanised shutter, with a faded hand-painted request to keep the entrance clear.
+    g.grad(6, iy, T - 12, ih, [[0, '#656e6e'], [0.42, '#a2a7a0'], [1, '#787c74']], 'detail', false);
+    for (let y = iy; y < bottom; y += 7) {
+      g.rect(6, y, T - 12, 2, 'rgba(34,39,38,0.4)');
+      g.rect(6, y + 2, T - 12, 1.5, 'rgba(237,228,209,0.35)');
+    }
+    g.text('गेटसमोर वाहन लावू नये', 128, iy + ih / 2, 19, '#763d31', { font: FONT_DEVA, weight: 700, maxWidth: 204 });
+    g.rect(94, bottom - 15, 68, 4, '#42463f');
+    g.rect(124, bottom - 18, 8, 11, '#b39562');
     g.streaks(6, iy, T - 12, ih, seed, 0.12);
     return;
   }
-  // Interior: back wall lit by a tube light.
-  const back = ['#efe6c9', '#cfe3f1', '#e9f5ee', '#f3e3e8', '#ddd5c6', '#f6efe0', '#e8dcc6'][v];
-  g.rect(6, iy, T - 12, ih, back, 'glass');
-  g.rect(40, iy + 6, 176, 5, '#ffffff', 'light');
-  // Shelves and goods.
-  if (v === 0 || v === 2 || v === 4) {
-    for (let sy = iy + 24; sy < bottom - 60; sy += 34) {
-      g.rect(10, sy + 26, T - 20, 4, '#7a5a3c');
-      for (let sx = 12; sx < T - 20; sx += 9 + r() * 6) g.rect(sx, sy + 6 + r() * 6, 7, 20, v === 2 ? (r() < 0.5 ? '#ffffff' : '#7fb3d5') : SHOP_GOODS[Math.floor(r() * SHOP_GOODS.length)]);
+  // The back of the shop sits in the shade. Keep the tube and the glass
+  // display highlights small enough to read at pavement height.
+  const back = ['#a7987b', '#8d9a98', '#b1bcab', '#aa9686', '#979184', '#ad9581', '#ac9e8a'][v];
+  g.grad(6, iy, T - 12, ih, [[0, '#696157'], [0.24, back], [0.8, back], [1, '#696359']], 'interior');
+  g.rect(64, iy + 9, 126, 5, '#514f44');
+  g.rect(68, iy + 10, 118, 2, '#f8efd4', 'light');
+  const shelf = (x, y, w) => {
+    g.rect(x, y, w, 7, '#514536');
+    g.rect(x, y, w, 2, '#afa18a');
+    g.grad(x, y + 7, w, 6, [[0, 'rgba(30,27,23,.35)'], [1, 'rgba(30,27,23,0)']], 'stain');
+  };
+  const goods = ['#9c4f3a', '#b98541', '#9f994f', '#597962', '#51717c', '#826f73', '#c5b697'];
+  if (v === 0 || v === 2) {
+    // Packs are stocked in runs of the same product, with gaps between runs.
+    for (const y of [iy + 58, iy + 94, iy + 128]) {
+      g.rect(20, y - 26, 210, 27, '#5c594a');
+      for (let x = 23; x < 220;) {
+        const w = 6 + r() * 5, h = 12 + r() * 12, count = 2 + Math.floor(r() * 4);
+        const col = goods[Math.floor(r() * goods.length)];
+        for (let n = 0; n < count && x + w < 230; n++, x += w + 1) {
+          g.rect(x, y - h, w, h, v === 2 ? '#c0bda9' : col);
+          g.rect(x, y - h + 2, w - 1, 2, v === 2 ? col : '#c3bba5');
+          g.rect(x + 1, y - h * 0.55, w - 2, 3, v === 2 ? col : '#d0c5a4');
+          g.rect(x + w - 2, y - h, 2, h, 'rgba(47,40,32,.22)', 'stain');
+        }
+        x += 2 + r() * 6;
+      }
+      shelf(17, y, 218);
     }
+    for (const x of [15, 126, 233]) g.rect(x, iy + 27, 2, 113, '#676359');
   }
   if (v === 0) {
-    // Kirana: grain sacks out front, chips strips hanging.
-    for (let sx = 14; sx < 240; sx += 46) { g.poly([[sx, bottom], [sx + 40, bottom], [sx + 36, bottom - 44], [sx + 4, bottom - 44]], '#e7d7b0'); g.rect(sx + 6, bottom - 50, 28, 8, ['#c9a227', '#8b5a2b', '#e8e0d0', '#d35400'][Math.floor(r() * 4)]); }
-    for (let sx = 20; sx < 236; sx += 30) for (let k = 0; k < 4; k++) g.rect(sx, iy + 14 + k * 14, 18, 12, SHOP_GOODS[(k + sx) % SHOP_GOODS.length]);
-  } else if (v === 1) {
-    // Mobile shop: blue glow, posters and a glass counter.
-    g.rect(6, iy, T - 12, ih, '#cfe8ff', 'glass');
-    for (let px = 20; px < 230; px += 54) { g.rect(px, iy + 20, 40, 64, '#1b4f8a'); g.rect(px + 6, iy + 26, 28, 46, '#5dade2', 'glass'); }
-    g.rect(10, bottom - 70, T - 20, 62, '#9ec9e8', 'glass'); g.rect(10, bottom - 70, T - 20, 5, '#d0d0d0');
-  } else if (v === 2) {
-    g.rect(100, iy + 2, 56, 20, '#1e8449'); g.rect(122, iy + 4, 12, 16, '#fff', 'light'); g.rect(118, iy + 8, 20, 8, '#fff', 'light');
-    g.rect(10, bottom - 56, T - 20, 48, '#f4f6f6'); g.rect(10, bottom - 56, T - 20, 4, '#1e8449');
-  } else if (v === 3) {
-    // Cloth centre: saris hanging in rows.
-    for (let sx = 12; sx < T - 20; sx += 15) g.poly([[sx, iy + 18], [sx + 13, iy + 18], [sx + 15, bottom - 30], [sx - 2, bottom - 30]], SHOP_GOODS[Math.floor(r() * SHOP_GOODS.length)]);
-    g.rect(6, bottom - 30, T - 12, 22, '#7a5a3c');
-  } else if (v === 4) {
-    // Hardware: pipes and buckets out front.
-    for (let px = 14; px < 120; px += 8) g.rect(px, bottom - 120, 5, 112, r() < 0.5 ? '#9aa0a0' : '#e0e0e0');
-    for (let bx = 136; bx < 236; bx += 34) { g.poly([[bx, bottom], [bx + 28, bottom], [bx + 32, bottom - 34], [bx - 4, bottom - 34]], SHOP_GOODS[Math.floor(r() * SHOP_GOODS.length)]); }
-  } else if (v === 5) {
-    // Sweets: steel trays of jalebi and laddoo behind a glass counter.
-    g.rect(10, bottom - 90, T - 20, 82, '#d8eef2', 'glass');
-    for (let tx = 18; tx < 236; tx += 44) for (let ty = 0; ty < 2; ty++) {
-      g.rect(tx, bottom - 80 + ty * 38, 38, 26, '#b9bfc2');
-      const c = ['#f39c12', '#f7dc6f', '#e67e22', '#f5f5dc', '#d35400'][(tx / 44 + ty) % 5 | 0];
-      for (let k = 0; k < 8; k++) g.circle(tx + 6 + (k % 4) * 9, bottom - 74 + ty * 38 + Math.floor(k / 4) * 10, 4.5, c);
+    // Open jute grain sacks rolled down around mounds of rice and pulses.
+    const grain = ['#c4ab69', '#986f41', '#cbbda0', '#af7950'];
+    for (let k = 0; k < 4; k++) {
+      const x = 19 + k * 52, y = bottom - 32 + (k % 2) * 3;
+      g.poly([[x + 3,y], [x + 8,y - 6], [x + 21,y - 9], [x + 37,y - 6], [x + 41,y], [x + 38,y + 3], [x + 6,y + 3]], grain[k]);
+      g.poly([[x + 3,y], [x + 15,y + 2], [x + 32,y + 1], [x + 42,y - 1], [x + 43,y + 9], [x + 40,bottom - 4], [x + 6,bottom - 4], [x + 1,y + 9]], '#aa9470');
+      g.line(x + 4,y + 2,x + 40,y + 2,'#d5c3a4',3);
+      g.line(x + 32,y + 8,x + 35,bottom - 6,'#817052',2);
+      for (let n=0;n<16;n++) g.rect(x + 9 + r()*24, y - 2 - r()*3, 1.1, 0.7, '#e0c997');
     }
+    for (const x of [18, 33]) for (let k = 0; k < 5; k++) {
+      const y = iy + 17 + k * 12;
+      g.poly([[x,y], [x + 10,y], [x + 11,y + 9], [x + 8,y + 11], [x - 1,y + 10]], goods[k]);
+      g.rect(x + 1, y + 1, 8, 1.2, '#ccbe9c');
+      g.rect(x + 2, y + 5, 5, 2, '#e0cb99');
+    }
+  } else if (v === 1) {
+    // Lit display niches and boxed handsets behind a glass sales counter.
+    for (let i = 0; i < 3; i++) {
+      const x = 21 + i * 71;
+      g.rect(x, iy + 27, 65, 67, '#4f5b59');
+      g.grad(x + 3, iy + 30, 59, 61, [[0,'#a0aaa0'],[1,'#778782']]);
+      for (const y of [iy + 54, iy + 83]) {
+        for (let j=0;j<4;j++) {
+          const px = x + 8 + j * 13;
+          g.rect(px,y - 17,9,17,'#454b49');
+          g.rect(px + 1,y - 15,7,12,j%2 ? '#708886' : '#a79b87');
+        }
+        shelf(x + 4, y, 56);
+      }
+    }
+    g.rect(16, bottom - 65, 224, 58, '#536862');
+    g.grad(20, bottom - 61, 216, 46, [[0, '#82938b'], [1, '#52635c']]);
+    for (let x = 25; x < 223; x += 24) g.rect(x, bottom - 28 - (x%3)*2, 18, 9, '#a6a392');
+    for (const x of [17, 89, 164, 238]) g.rect(x, bottom - 63, 2, 54, '#b6b3a2');
+    shelf(15, bottom - 66, 226);
+  } else if (v === 2) {
+    g.rect(196, iy + 8, 25, 19, '#426d56');
+    g.rect(206, iy + 10, 5, 14, '#d2d5ba'); g.rect(201, iy + 15, 15, 5, '#d2d5ba');
+    g.rect(18, bottom - 43, 218, 39, '#8a9987');
+    g.rect(15, bottom - 47, 225, 5, '#d1c5a9');
+    for (const x of [84,165]) g.rect(x, bottom - 41, 2, 35, '#6a796c');
+  } else if (v === 3) {
+    const dyes = ['#97504b', '#36676b', '#8b6378', '#4e6179', '#b17a48', '#76815f', '#c5ab84'];
+    g.line(11, iy + 22, T - 11, iy + 22, '#726959', 3);
+    for (let sx = 18; sx < T - 20; sx += 21) {
+      const y = iy + 22 + r() * 4, hem = bottom - 32 - r() * 12;
+      g.poly([[sx, y], [sx + 16, y + 1], [sx + 18, hem - 1], [sx + 9, hem + 2], [sx - 1, hem]], dyes[Math.floor(r() * dyes.length)]);
+      g.grad(sx, y + 2, 17, hem - y - 4, [[0, 'rgba(33,22,26,.38)'], [.36, 'rgba(255,235,196,.2)'], [.66,'rgba(33,22,26,.2)'], [1, 'rgba(33,22,26,.36)']], 'stain', false);
+      g.line(sx, hem - 5, sx + 17, hem - 4, '#b7a07b', 2);
+      g.line(sx + 1, hem - 9, sx + 16, hem - 8, '#927d64', 1);
+    }
+    shelf(15, bottom - 26, 225);
+  } else if (v === 4) {
+    // Workshop pegboard, open bins and galvanised pipe stock.
+    g.rect(23, iy + 25, 119, 91, '#786950');
+    for (let x=26;x<139;x+=7) for(let y=iy+28;y<iy+113;y+=7) g.rect(x,y,1.6,1.6,'#4a4437');
+    for (let k=0;k<9;k++) {
+      const x=32 + k%5*23, y=iy+37+Math.floor(k/5)*39;
+      g.line(x,y,x-2,y+19,'#b1aaa0',3);
+      g.line(x-2,y+13,x-3,y+23,k%2?'#654d3d':'#55574b',4);
+      g.line(x-3,y-2,x+3,y+2,'#bdb7ab',4);
+    }
+    for (let k=0;k<10;k++){
+      const x=165+k*6, y=iy+35+r()*26;
+      g.line(x+8,y,x,bottom-7,k%2?'#9f9c8a':'#777c76',4);
+      g.line(x+8,y,x,bottom-7,'#c6bfa8',1);
+    }
+    shelf(16,bottom-77,135);
+    for(let k=0;k<3;k++){
+      const x=23+k*40;
+      g.poly([[x,bottom-49],[x+34,bottom-49],[x+30,bottom-8],[x+4,bottom-8]],['#627572','#8e8060','#687d82'][k]);
+      g.rect(x-1,bottom-50,36,4,'#a29c85');
+    }
+  } else if (v === 5) {
+    // Bakery shelves, rounded loaves and a steel-framed mithai display case.
+    const upper = iy + 59, lower = iy + 104;
+    for (let k = 0; k < 7; k++) {
+      const x = 21 + k * 30, h = 12 + r() * 5;
+      g.poly([[x, upper], [x + 1, upper - h + 4], [x + 5, upper - h], [x + 19, upper - h - 1],
+        [x + 25, upper - h + 4], [x + 26, upper]], k % 3 ? '#c49460' : '#ba9a72');
+      for (let j = 0; j < 3; j++) g.line(x + 7 + j * 5, upper - h + 2, x + 4 + j * 5, upper - h + 6, '#e4cba1', 1.5);
+    }
+    shelf(17, upper, 220);
+    for (let k = 0; k < 4; k++) {
+      const x = 22 + k * 54, h = k % 2 ? 11 : 16;
+      g.rect(x, lower - 2, 43, 2, '#c0ad91');
+      g.rect(x + 3, lower - 2 - h, 37, h, k % 2 ? '#906748' : '#c6a788');
+      g.rect(x + 3, lower - 3 - h, 37, 3, k % 2 ? '#dfc3a8' : '#dbc9a9');
+      g.rect(x + 3, lower - 7, 37, 2, '#9c7761');
+      for (let j = 0; j < 4; j++) g.circle(x + 8 + j * 8, lower - 5 - h, 2.1, j % 2 ? '#a8634e' : '#e0c7a0');
+    }
+    shelf(17, lower, 220);
+    g.grad(14,bottom-67,228,63,[[0,'#747f76'],[0.5,'#4c544f'],[1,'#6e6150']]);
+    for (let n=0;n<8;n++) {
+      const x=20+(n%4)*54, y=bottom-54+Math.floor(n/4)*24;
+      g.rect(x,y,49,18,'#a09c8e'); g.rect(x+2,y+1,45,13,'#675d4e');
+      const tones=['#b9834e','#c69859','#bbad8b','#936c45'];
+      for(let j=0;j<12;j++) g.circle(x+5+(j%6)*7,y+4+Math.floor(j/6)*7,3+r(),tones[n%4]);
+      g.line(x,y+17,x+48,y+17,'#d4c7b0',1.3);
+    }
+    for (const x of [14,126,241]) g.rect(x,bottom-68,2.5,65,'#d0c8b6');
+    g.rect(13,bottom-69,231,3,'#c3c3b0');
+    g.line(28,bottom-32,84,bottom-62,'rgba(225,232,218,.23)',2,'stain');
+    g.line(152,bottom-35,193,bottom-57,'rgba(225,232,218,.18)',2,'stain');
   } else {
-    // Tea stall: steel kettle, glasses, a bench and a menu board.
-    g.rect(14, iy + 14, 90, 70, '#22313a'); g.text('चहा ₹10', 59, iy + 34, 22, '#f9e79f', { font: FONT_DEVA, weight: 700 });
-    g.text('वडापाव ₹15', 59, iy + 62, 18, '#fff', { font: FONT_DEVA, weight: 700 });
-    g.rect(120, bottom - 70, 120, 8, '#7a5a3c'); g.circle(160, bottom - 84, 16, '#c0c4c6'); g.rect(176, bottom - 92, 14, 6, '#c0c4c6');
-    for (let k = 0; k < 6; k++) g.rect(196 + (k % 3) * 12, bottom - 86 - Math.floor(k / 3) * 14, 8, 12, 'rgba(230,240,240,0.9)');
-    g.rect(20, bottom - 32, 90, 8, '#6d4c33'); g.rect(26, bottom - 24, 6, 16, '#6d4c33'); g.rect(98, bottom - 24, 6, 16, '#6d4c33');
+    g.rect(18, iy + 23, 85, 58, '#4a3f33'); g.rect(21,iy+26,79,52,'#414a40');
+    g.text('चहा ₹10', 60, iy + 42, 14, '#d3c7aa', { font: FONT_DEVA, weight: 700 });
+    g.text('वडापाव ₹15', 60, iy + 61, 12, '#d3c7aa', { font: FONT_DEVA, weight: 700 });
+    for(let k=0;k<4;k++) {
+      const x=138+k*22;
+      g.rect(x,iy+46,16,23,['#9b866d','#9a7657'][k%2]); g.rect(x-1,iy+43,18,4,'#c0b39d'); g.rect(x+2,iy+54,12,7,'#c5b79a');
+    }
+    shelf(131,iy+69,101);
+    g.rect(19,bottom-57,215,51,'#736754'); shelf(15,bottom-63,222);
+    g.circle(155,bottom-75,13,'#93988b'); g.rect(147,bottom-90,17,5,'#b6b4a2');
+    g.line(164,bottom-78,176,bottom-83,'#aab0a0',4);
+    for(let k=0;k<5;k++) g.poly([[185+k*8,bottom-73],[191+k*8,bottom-73],[190+k*8,bottom-64],[186+k*8,bottom-64]],'#babba5');
   }
+  // The jambs, threshold and shutter recess give even an open shop a clear depth.
+  g.grad(6, iy, T - 12, ih, [[0, 'rgba(31,30,26,0.52)'], [0.12, 'rgba(31,30,26,0.25)'], [0.36, 'rgba(31,30,26,0.02)'], [1, 'rgba(31,30,26,0.08)']], 'stain');
+  g.grad(6, iy, T - 12, ih, [[0, 'rgba(26,22,19,0.55)'], [0.16, 'rgba(26,22,19,0.04)'], [0.84, 'rgba(26,22,19,0.04)'], [1, 'rgba(26,22,19,0.55)']], 'stain', false);
+  for (const x of [6, T - 13]) {
+    g.rect(x, iy, 7, ih, '#645e53');
+    g.rect(x + 1, iy, 2, ih, '#9c9485');
+  }
+  g.rect(7, bottom - 5, T - 14, 5, '#776d5d');
+  g.rect(7, bottom - 5, T - 14, 1.5, '#b9ad98');
 }
 
 function paintGround(g, v, seed) {
@@ -478,7 +623,7 @@ function paintGround(g, v, seed) {
       g.rect(184, 110, 40, 16, '#f5f5f5'); g.text('पाटील', 204, 118, 12, '#222', { font: FONT_DEVA, weight: 700 });
       g.circle(128, 34, 7, '#fff4c4', 'light');
       g.rect(70, 240, 116, 8, '#bfb6a6');
-      window1(g, seed + 3, { frame: FRAMES[2], w: 40, h: 60, sill: 90 });
+      window1(g, seed + 3, { frame: FRAMES[2], w: 40, h: 60, sill: 90, centerX: 38 });
       break;
     }
     case 1: {
@@ -543,24 +688,21 @@ function paintBlank(g, v, seed) {
   if (v === 7) { g.rect(0, 180, T, 76, '#c9a227', 'wall'); }
 }
 
-function asphalt(g, seed, base = '#5c5f60') {
+const ROAD_BASE = '#6c6f70'; // one weathered grey for every road; tune here only
+function asphalt(g, seed, base = ROAD_BASE) {
   g.rect(0, 0, T, T, base);
-  // Sun-faded binder: broad stains plus a fine grain, periodic along the road.
-  const stain = fbm(seed, [[3, 0.5], [6, 0.3], [12, 0.2]]);
-  const chips = periodicNoise(96, seed + 5);
+  // Laid in world space on both axes (citymat mode 3), so every noise here is periodic both
+  // ways; lanes, wheel tracks and markings are drawn per road by the shader, not baked in.
+  const stain = fbm(seed, [[2, 0.45], [4, 0.35], [8, 0.2]]);
+  const chips = periodicNoise(128, seed + 5), fine = periodicNoise(64, seed + 7);
   const r = rng(seed + 9);
   g.pixels(0, 0, T, T, (u, v, c) => {
-    const k = 0.86 + stain(u, v) * 0.26 + (chips(u, v) - 0.5) * 0.14 + (r() - 0.5) * 0.1;
+    const k = 0.93 + (stain(u, v) - 0.5) * 0.12 + (chips(u, v) - 0.5) * 0.16 + (fine(u, v) - 0.5) * 0.08 + (r() - 0.5) * 0.12;
     c[0] *= k; c[1] *= k; c[2] *= k;
   });
-  // Pale stone chips where the binder has worn off.
-  g.speckle(0, 0, T, T, 700, ['rgba(170,166,156,0.28)', 'rgba(25,25,25,0.25)', 'rgba(140,136,128,0.3)'], 1.1, 'detail', seed);
-  // Tyre-polished wheel tracks and oil dripped down the middle of each lane.
-  if (g.mode === 'color') {
-    g.rect(34, 0, 46, T, 'rgba(0,0,0,0.08)'); g.rect(176, 0, 46, T, 'rgba(0,0,0,0.08)');
-    g.rect(98, 0, 18, T, 'rgba(10,8,6,0.07)'); g.rect(140, 0, 18, T, 'rgba(10,8,6,0.07)');
-  }
-  g.cracks(3, seed + 2, 0.32);
+  // Aggregate: pale quartz and dark basalt chips a pixel or two across (1.5-3 cm at 4 m a repeat).
+  g.speckle(0, 0, T, T, 2600, ['rgba(198,194,184,0.34)', 'rgba(150,146,138,0.3)', 'rgba(26,26,28,0.34)'], 1.0, 'detail', seed);
+  g.cracks(2, seed + 2, 0.22, true, true);
 }
 
 /** Painted road marking with the paint worn through in patches. */
@@ -573,6 +715,42 @@ function marking(g, x, y, w, h, seed, color = '#e4dfcf') {
     if (k + (r() - 0.5) * 0.25 < 0.42) { c[0] = c[0] * 0.45 + 30; c[1] = c[1] * 0.45 + 30; c[2] = c[2] * 0.45 + 30; }
     else { const d = 0.88 + r() * 0.12; c[0] *= d; c[1] *= d; c[2] *= d; }
   });
+}
+
+// A 2.4 m repeat, with 300 × 150 mm chamfered blocks laid in a running bond.
+// Both tiles share the bed exactly, including the bricks that straddle its ends.
+function footpath(g, drain) {
+  g.rect(0, 0, T, T, '#80796d');
+  if (g.mode !== 'color') return;
+  const r = rng(8671);
+  const concrete = ['#aca69a', '#b8b1a4', '#afa89a', '#b4ac9e', '#a49f96'];
+  const red = ['#a67965', '#a1735f', '#aa7d68', '#99705f', '#a77b68'];
+  for (let row = 0; row < 16; row++) {
+    const y = row * 16, palette = row === 2 || row === 14 ? red : concrete;
+    for (let col = 0; col < 8; col++) {
+      const x = col * 32 + (row % 2) * 16, face = palette[Math.floor(r() * palette.length)];
+      for (const left of x > T - 32 ? [x, x - T] : [x]) {
+        g.rect(left + 0.8, y + 0.8, 30.4, 14.4, face);
+        g.line(left + 1.6, y + 1.6, left + 30, y + 1.6, 'rgba(242,230,203,0.35)', 1.1);
+        g.line(left + 2, y + 14.2, left + 30.4, y + 14.2, 'rgba(63,54,44,0.27)', 1.1);
+      }
+    }
+  }
+  g.speckle(0, 0, T, T, 3500, ['rgba(46,40,37,0.17)', 'rgba(246,235,209,0.23)'], 1.4, 'detail', 73);
+  if (drain) {
+    // Cast-iron storm inlet on the kerb side, flush with a rectangular concrete collar.
+    const x = 87, y = 199;
+    g.rect(x - 3, y - 3, 81, 49, '#8b8376');
+    g.rect(x, y, 75, 43, '#6c655a');
+    g.rect(x + 2, y + 2, 71, 39, '#403e38');
+    g.rect(x + 5, y + 5, 65, 33, '#242722');
+    for (let i = 0; i < 9; i++) {
+      const left = x + 7 + i * 7;
+      g.rect(left, y + 5, 3.8, 33, '#5c5c50');
+      g.rect(left, y + 5, 1.1, 33, '#868374');
+    }
+    g.rect(x + 4, y + 20, 67, 3, '#4c4d43');
+  }
 }
 
 function paintSurface(g, c, row, seed) {
@@ -590,7 +768,7 @@ function paintSurface(g, c, row, seed) {
         break;
       }
       case 1: asphalt(g, seed); break;
-      case 2: asphalt(g, seed); marking(g, 124, 0, 8, 128, seed + 11); break;
+      case 2: footpath(g, true); break;
       case 3: asphalt(g, seed, '#585b5c'); marking(g, 10, 0, 7, T, seed + 12); marking(g, 239, 0, 7, T, seed + 13); marking(g, 124, 0, 8, 150, seed + 14); break;
       case 4: { // CC road: cement concrete slabs with sawn joints and tyre grime
         g.rect(0, 0, T, T, '#a8a69e');
@@ -603,14 +781,14 @@ function paintSurface(g, c, row, seed) {
         g.cracks(2, seed + 3, 0.3);
         break;
       }
-      case 5: // interlocking pavers
-        g.rect(0, 0, T, T, '#9c9a94');
-        for (let y = 0; y < T; y += 32) for (let x = (y / 32) % 2 ? -16 : 0; x < T; x += 32) g.rect(x + 1.5, y + 1.5, 29, 29, ((x + y) / 32) % 3 === 0 ? '#a65d4a' : '#b3b0a8');
-        g.blotch(0, 0, T, T, seed, 0.18, '60,50,40');
-        break;
-      case 6: // black-and-yellow kerb stones
-        for (let x = 0; x < T; x += 64) { g.rect(x, 0, 32, T, '#1d1d1d'); g.rect(x + 32, 0, 32, T, '#f2c230'); }
-        g.blotch(0, 0, T, T, seed, 0.2, '60,50,40');
+      case 5: footpath(g, false); break;
+      case 6: // Worn safety paint over precast concrete, in 0.6 m sections.
+        for (let x = 0; x < T; x += 64) {
+          g.rect(x, 0, 64, T, x % 128 ? '#d6b350' : '#3d3e39');
+          g.rect(x, 0, 2, T, '#736e60');
+        }
+        g.speckle(0, 0, T, T, 1250, ['rgba(173,163,139,0.55)', 'rgba(72,64,52,0.21)'], 2, 'detail', seed);
+        g.grad(0, 0, T, T, [[0, 'rgba(85,72,53,0)'], [0.7, 'rgba(85,72,53,0.04)'], [1, 'rgba(85,72,53,0.33)']], 'stain');
         break;
       default: { // dusty ground (paintable so each zone tints it)
         g.rect(0, 0, T, T, '#d6cfc2', 'wall');
@@ -809,18 +987,19 @@ const LANDMARK_SIGNS = {
   'nanded-bus-stand': ['नांदेड मध्यवर्ती बसस्थानक', 'NANDED CENTRAL BUS STAND', 0],
   'nanded-airport': ['श्री गुरु गोबिंद सिंह जी विमानतळ', 'SHRI GURU GOBIND SINGH JI AIRPORT, NANDED', 7],
 };
+// Marathi name, English name and stock tile in ROW.SHOP.
 export const SHOP_SIGNS = [
-  ['श्री गणेश किराणा', 'SHREE GANESH KIRANA'], ['साई मेडिकल', 'SAI MEDICAL & GENERAL'], ['बालाजी मोबाईल्स', 'BALAJI MOBILES'],
-  ['जय मल्हार हार्डवेअर', 'JAI MALHAR HARDWARE'], ['हॉटेल जय भवानी', 'HOTEL JAI BHAVANI'], ['पाटील टी हाऊस', 'PATIL TEA HOUSE'],
-  ['ओम साई क्लॉथ सेंटर', 'OM SAI CLOTH CENTRE'], ['माऊली स्वीट्स', 'MAULI SWEETS'], ['सुरेश हेअर सलून', 'SURESH HAIR SALOON'],
-  ['राज फोटो स्टुडिओ', 'RAJ PHOTO STUDIO'], ['गोदावरी इलेक्ट्रिकल्स', 'GODAVARI ELECTRICALS'], ['शिवनेरी झेरॉक्स', 'SHIVNERI XEROX & ONLINE'],
-  ['साई श्रद्धा भोजनालय', 'SAI SHRADDHA BHOJNALAYA'], ['दत्त पान सेंटर', 'DATTA PAN CENTRE'], ['नांदेड सायकल मार्ट', 'NANDED CYCLE MART'],
-  ['अंबिका ज्वेलर्स', 'AMBIKA JEWELLERS'], ['वैभव टेलर्स', 'VAIBHAV TAILORS'], ['तुळजा भवानी ट्रॅव्हल्स', 'TULJA BHAVANI TRAVELS'],
-  ['शुभम ऑटो पार्ट्स', 'SHUBHAM AUTO PARTS'], ['लक्ष्मी बांगड्या', 'LAXMI BANGLES'], ['श्री राम मेडिकोज', 'SHRI RAM MEDICOS'],
-  ['हजूर साहिब ढाबा', 'HAZUR SAHIB DHABA'], ['खालसा मोटर गॅरेज', 'KHALSA MOTOR GARAGE'], ['गुरु कृपा स्वीट्स', 'GURU KRIPA SWEETS'],
-  ['न्यू इंडिया मोबाईल रिपेअरिंग', 'NEW INDIA MOBILE REPAIRING'], ['आई तुळजा स्टील सेंटर', 'AAI TULJA STEEL CENTRE'], ['समर्थ बुक डेपो', 'SAMARTH BOOK DEPOT'],
-  ['व्हिजन क्लासेस', 'VISION CLASSES • NEET / JEE'], ['स्वामी समर्थ पिठाची गिरणी', 'SWAMI SAMARTH FLOUR MILL'], ['रॉयल बेकरी', 'ROYAL BAKERY & CAKE SHOP'],
-  ['अण्णा रंग गॅरेज', "ANNA'S RANG GARAGE"], ['एमएच २६ कार वॉश', 'MH-26 CAR WASH'],
+  ['श्री गणेश किराणा', 'SHREE GANESH KIRANA', 0], ['साई मेडिकल', 'SAI MEDICAL & GENERAL', 2], ['बालाजी मोबाईल्स', 'BALAJI MOBILES', 1],
+  ['जय मल्हार हार्डवेअर', 'JAI MALHAR HARDWARE', 4], ['हॉटेल जय भवानी', 'HOTEL JAI BHAVANI', 6], ['पाटील टी हाऊस', 'PATIL TEA HOUSE', 6],
+  ['ओम साई क्लॉथ सेंटर', 'OM SAI CLOTH CENTRE', 3], ['माऊली स्वीट्स', 'MAULI SWEETS', 5], ['सुरेश हेअर सलून', 'SURESH HAIR SALOON', 1],
+  ['राज फोटो स्टुडिओ', 'RAJ PHOTO STUDIO', 1], ['गोदावरी इलेक्ट्रिकल्स', 'GODAVARI ELECTRICALS', 4], ['शिवनेरी झेरॉक्स', 'SHIVNERI XEROX & ONLINE', 1],
+  ['साई श्रद्धा भोजनालय', 'SAI SHRADDHA BHOJNALAYA', 6], ['दत्त पान सेंटर', 'DATTA PAN CENTRE', 0], ['नांदेड सायकल मार्ट', 'NANDED CYCLE MART', 4],
+  ['अंबिका ज्वेलर्स', 'AMBIKA JEWELLERS', 1], ['वैभव टेलर्स', 'VAIBHAV TAILORS', 3], ['तुळजा भवानी ट्रॅव्हल्स', 'TULJA BHAVANI TRAVELS', 1],
+  ['शुभम ऑटो पार्ट्स', 'SHUBHAM AUTO PARTS', 4], ['लक्ष्मी बांगड्या', 'LAXMI BANGLES', 3], ['श्री राम मेडिकोज', 'SHRI RAM MEDICOS', 2],
+  ['हजूर साहिब ढाबा', 'HAZUR SAHIB DHABA', 6], ['खालसा मोटर गॅरेज', 'KHALSA MOTOR GARAGE', 4], ['गुरु कृपा स्वीट्स', 'GURU KRIPA SWEETS', 5],
+  ['न्यू इंडिया मोबाईल रिपेअरिंग', 'NEW INDIA MOBILE REPAIRING', 1], ['आई तुळजा स्टील सेंटर', 'AAI TULJA STEEL CENTRE', 4], ['समर्थ बुक डेपो', 'SAMARTH BOOK DEPOT', 0],
+  ['व्हिजन क्लासेस', 'VISION CLASSES • NEET / JEE', 1], ['स्वामी समर्थ पिठाची गिरणी', 'SWAMI SAMARTH FLOUR MILL', 0], ['रॉयल बेकरी', 'ROYAL BAKERY & CAKE SHOP', 5],
+  ['अण्णा रंग गॅरेज', "ANNA'S RANG GARAGE", 4], ['एमएच २६ कार वॉश', 'MH-26 CAR WASH', 4],
 ];
 
 /** Signboards for shops (first 32 slots) and every researched place with a frontage. */
